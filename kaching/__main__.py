@@ -4,6 +4,8 @@
         query the stores and print the message; no Telegram, no state written
     python -m kaching --state FILE
         send to Telegram (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID), then update FILE
+    python -m kaching --state FILE --resend
+        also send each store's latest day with sales again, even if sent already
 
 Store credentials come from environment variables (see README). A store that
 fails is reported in the message and makes the run exit 1 after the message
@@ -25,7 +27,7 @@ from .report import Outcome, message, new_dates, sale_dates
 STORES = [appstore.STORE, msstore.STORE, googleplay.STORE]
 
 
-def collect(env, state, today):
+def collect(env, state, today, resend=False):
     outcomes = []
     for store in STORES:
         entry = statefile.store_entry(state, store.key)
@@ -35,7 +37,8 @@ def collect(env, state, today):
             if missing:
                 raise StoreError("설정 없음: " + ", ".join(missing))
             o.fetched = store.fetch(env, today)
-            o.new_dates = new_dates(o.fetched, None if entry is None else statefile.sent_dates(entry))
+            sent = None if entry is None or resend else statefile.sent_dates(entry)
+            o.new_dates = new_dates(o.fetched, sent)
         except StoreError as e:
             o.error = str(e)
         except Exception as e:
@@ -78,6 +81,8 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true",
                     help="print the message; don't send it or write state")
     ap.add_argument("--state", type=Path, help="JSON file of days already reported")
+    ap.add_argument("--resend", action="store_true",
+                    help="send each store's latest day with sales even if it went out already")
     ap.add_argument("--today", type=dt.date.fromisoformat, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     if not args.dry_run and not args.state:
@@ -85,7 +90,7 @@ def main(argv=None) -> int:
 
     today = args.today or dt.datetime.now(dt.timezone.utc).date()
     state = statefile.load(args.state)
-    outcomes = collect(os.environ, state, today)
+    outcomes = collect(os.environ, state, today, args.resend)
 
     needs_rates = any(s.currency != "USD" for o in outcomes if o.fetched for s in o.fetched.sales)
     rates = fx.usd_rates() if needs_rates else None

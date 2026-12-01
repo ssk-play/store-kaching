@@ -1,8 +1,9 @@
 """Google Play estimated sales, from the monthly report in the developer
 account's Cloud Storage bucket (gs://<bucket>/sales/salesreport_YYYYMM.zip).
 
-Amounts are what buyers were charged ("Charged Amount": before Google's fee,
-tax included), in the buyer's currency, so one day mixes many currencies.
+Amounts are net: what buyers were charged ("Charged Amount") less the tax
+in it ("Taxes Collected") and Google's fee (fee_rate), in the buyer's
+currency, so one day mixes many currencies.
 Google rewrites the month's file about once a day, adding orders charged or
 refunded recently; an order can take a couple of days to show up. So a day
 counts only once a file written SETTLE_DAYS after it exists. The previous
@@ -35,7 +36,25 @@ STORAGE = "https://storage.googleapis.com/storage/v1/b"
 WINDOW_DAYS = 14   # days back that count; well under state.KEEP_DAYS
 SETTLE_DAYS = 2
 COLUMNS = ("Order Charged Date", "Financial Status", "Product Title", "Package ID", "Product Type",
-           "Currency of Sale", "Charged Amount", "Base Plan or Purchase Option ID")
+           "Currency of Sale", "Taxes Collected", "Charged Amount", "Base Plan or Purchase Option ID",
+           "First USD 1M Eligible")
+
+# Google's fee, as the account's earnings reports (earnings/*.zip) charge it.
+# Checked against the 2026-08..10 reports: the 'Google fee' row is 15.0% of
+# the 'Charge' row (= this report's Item Price, i.e. charged less tax) for
+# subscriptions ("SUBSCRIPTIONS", 15) and for one-time products on the
+# first-USD-1M tier ("First USD 1M Eligible" = Yes, 15). One-time products
+# off that tier paid 30% (early 2026-08, before enrollment); a few of those
+# were 25% ("NEW_INSTALL"), which this report can't tell apart. No
+# APPS_GAMES_PROGRAM fee rows had shown up yet as of the 2026-10 report.
+FEE = 0.15
+FEE_OFF_TIER = 0.30
+
+
+def fee_rate(product_type: str, first_1m_eligible: str) -> float:
+    if "subscription" in product_type.lower() or first_1m_eligible.lower() == "yes":
+        return FEE
+    return FEE_OFF_TIER
 
 
 def _b64(data: bytes) -> str:
@@ -172,13 +191,17 @@ def parse(text: str, since: dt.date) -> list[Sale]:
         r = {k: (v or "").strip() for k, v in r.items() if k}
         try:
             date = dt.date.fromisoformat(r["Order Charged Date"])
-            amount = _number(r["Charged Amount"])
+            charged = _number(r["Charged Amount"])
+            tax = _number(r["Taxes Collected"] or "0")
         except ValueError:
             continue
         currency = r["Currency of Sale"]
-        if date < since or amount == 0 or not currency:
+        if date < since or charged == 0 or not currency:
             continue
-        qty = 0 if "partial" in r["Financial Status"].lower() else (1 if amount > 0 else -1)
+        qty = 0 if "partial" in r["Financial Status"].lower() else (1 if charged > 0 else -1)
+        # Refund rows carry negative Charged Amount and Taxes Collected (Item
+        # Price stays positive), so this is signed either way.
+        amount = (charged - tax) * (1 - fee_rate(r["Product Type"], r["First USD 1M Eligible"]))
         app, product = split_title(r["Product Title"], r["Package ID"])
         # Monthly and yearly plans of one subscription share a title.
         plan = r["Base Plan or Purchase Option ID"]
@@ -212,7 +235,6 @@ def fetch(env: Mapping[str, str], today: dt.date) -> Fetched:
 STORE = Store(
     key="googleplay",
     title="Google Play",
-    basis="결제액(수수료·세금 차감 전), USD 환산",
     env=("GOOGLE_PLAY_SA_KEY", "PLAY_REPORTS_BUCKET"),
     fetch=fetch,
 )

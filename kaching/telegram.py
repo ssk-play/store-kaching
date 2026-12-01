@@ -1,3 +1,4 @@
+import html
 import json
 import urllib.parse
 
@@ -7,10 +8,12 @@ LIMIT = 4096
 
 
 def send(bot_token: str, chat_id: str, text: str) -> None:
-    if len(text) > LIMIT:
-        text = text[:LIMIT - 2] + "\n…"
+    """Send `text` as a fixed-width block, so its columns line up."""
+    if len(text) > LIMIT - 20:   # the limit counts text after entity parsing
+        text = text[:LIMIT - 22] + "\n…"
     body = urllib.parse.urlencode({
-        "chat_id": chat_id, "text": text, "disable_web_page_preview": "true",
+        "chat_id": chat_id, "text": f"<pre>{html.escape(text, quote=False)}</pre>",
+        "parse_mode": "HTML", "disable_web_page_preview": "true",
     }).encode()
     try:
         resp = json.loads(call(f"https://api.telegram.org/bot{bot_token}/sendMessage",

@@ -5,7 +5,9 @@ from typing import Callable, Mapping
 
 @dataclass(frozen=True)
 class Sale:
-    """One line of a store's daily report, summed however the store splits it."""
+    """One line of a store's daily report, summed however the store splits it.
+
+    `amount` is what the developer keeps: after tax and the store's fee."""
     date: dt.date
     app: str
     product: str
@@ -32,6 +34,5 @@ class StoreError(Exception):
 class Store:
     key: str                      # state key; never change once deployed
     title: str                    # shown in the message
-    basis: str                    # what the amounts mean, shown in the message
     env: tuple[str, ...]          # required environment variables
     fetch: Callable[[Mapping[str, str], dt.date], Fetched]
