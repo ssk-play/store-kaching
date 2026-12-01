@@ -11,8 +11,9 @@
 Every review the stores return that was not sent before goes out, including
 on the first run. A review whose text or rating changed since it was sent goes
 out again marked "(수정)". Each comes with a Korean translation of its title
-and body, unless it is in Korean already or the translator fails (then the
-original goes alone). A store that fails doesn't stop the others; it is
+and body (Google Cloud Translation, signed in with GOOGLE_PLAY_SA_KEY; at most
+TRANSLATE_CHAR_LIMIT characters a run, default 20,000), unless it is in Korean
+already or the translation is skipped or fails (then the original goes alone). A store that fails doesn't stop the others; it is
 reported once it failed ALERT_AFTER runs in a row, then at most once a day.
 The run exits 0 even then (it runs every 10 minutes, and a failed run would
 mail the owner each time); it exits 2 only when Telegram can't be reached.
@@ -57,14 +58,14 @@ def collect(env, state, now: dt.datetime, resend: bool = False) -> list[core.Out
     return outcomes
 
 
-def items(outcomes, state, today: dt.date, korean=lambda text: None):
+def items(outcomes, state, today: dt.date, korean=lambda parts: None):
     """(text, on_sent) for each review and failure report, in message order.
-    `korean` translates a review's title and body (None: no translation)."""
+    `korean` translates a review's [title, body] (None: no translation)."""
     out = []
     for o in outcomes:
         e = core.entry(state, o.store.key)
         for review, edited in o.changed:
-            ko = korean("\n".join(x for x in (review.title, review.body) if x))
+            ko = korean([review.title, review.body])
             out.append((core.review_text(o.store, review, edited, ko),
                         lambda e=e, r=review: core.mark_sent(e, r)))
     for o in outcomes:
@@ -98,7 +99,9 @@ def main(argv=None) -> int:
     outcomes = collect(os.environ, state, now, args.resend)
     for o in outcomes:
         print(log_line(o))
-    todo = items(outcomes, state, now.date(), translate.Translator().korean)
+    translator = translate.Translator.from_env(os.environ)
+    todo = items(outcomes, state, now.date(), translator.korean)
+    print(translator.summary())
     messages = core.pack([text for text, _ in todo])
 
     if args.dry_run:

@@ -11,7 +11,7 @@ from unittest import mock
 import kaching.reviews.__main__ as cli
 from kaching import telegram
 from kaching.model import StoreError
-from kaching.http import NetworkError
+from kaching.http import HttpError, NetworkError
 from kaching.reviews import appstore, core, msstore, translate
 from kaching.reviews.model import Review, ReviewStore
 
@@ -115,54 +115,120 @@ def fake_store(key, result):
     return ReviewStore(key, key.upper(), (), fetch)
 
 
-def google_reply(text, source):
-    """A translate_a/single reply, as JSON bytes."""
-    return json.dumps([[[text, "orig", None, None, 10]], None, source]).encode()
+def google_reply(texts, source="en"):
+    """A Cloud Translation v2 reply, as JSON bytes."""
+    return json.dumps({"data": {"translations": [
+        {"translatedText": t, "detectedSourceLanguage": source} for t in texts]}}).encode()
+
+
+def fake_token(raw_key, scope):
+    if raw_key == "bad":
+        raise StoreError("인증 400 invalid_grant: 키 폐기·삭제됐는지 확인")
+    assert scope == translate.SCOPE
+    return "tok"
 
 
 class TranslateTest(unittest.TestCase):
     def setUp(self):
-        self.calls, self.reply = [], google_reply("좋은 앱\n잘 된다", "en")
+        self.calls, self.reply, self.tokens = [], google_reply(["좋은 앱", "잘 된다"]), []
 
-        def call(url, data=None, **kw):
-            self.calls.append((url, urllib.parse.parse_qs(data.decode())))
+        def call(url, data=None, headers=None, **kw):
+            self.calls.append((url, json.loads(data), headers))
             if isinstance(self.reply, Exception):
                 raise self.reply
             return self.reply
-        p = mock.patch.object(translate, "call", call)
-        p.start()
-        self.addCleanup(p.stop)
-        self.tr = translate.Translator()
 
-    def test_translates_with_post_and_auto_detect(self):
-        with redirect_stderr(StringIO()):
-            self.assertEqual(self.tr.korean("Nice app\nWorks"), "좋은 앱\n잘 된다")
-        url, form = self.calls[0]
-        self.assertIn("sl=auto", url)
-        self.assertIn("tl=ko", url)
-        self.assertEqual(form, {"q": ["Nice app\nWorks"]})
+        def token(raw_key, scope):
+            self.tokens.append(raw_key)
+            return fake_token(raw_key, scope)
+        for p in [mock.patch.object(translate, "call", call), mock.patch.object(translate, "_token", token)]:
+            p.start()
+            self.addCleanup(p.stop)
+        self.err = StringIO()
+        p = redirect_stderr(self.err)
+        p.__enter__()
+        self.addCleanup(p.__exit__, None, None, None)
+        self.tr = translate.Translator("{key}")
+
+    def test_title_and_body_in_one_request(self):
+        self.assertEqual(self.tr.korean([" Nice app ", "Works"]), "좋은 앱\n잘 된다")
+        self.reply = google_reply(["좋다"])
+        self.assertEqual(self.tr.korean(["", "Good"]), "좋다")
+        (url, body, headers), (_, body2, _) = self.calls
+        self.assertEqual(url, translate.URL)
+        self.assertEqual(body, {"q": ["Nice app", "Works"], "target": "ko", "format": "text"})
+        self.assertEqual(body2["q"], ["Good"])                    # empty title left out
+        self.assertEqual(headers["Authorization"], "Bearer tok")
+        self.assertEqual(self.tokens, ["{key}"])                  # one sign-in per run
+        self.assertEqual(self.tr.used, len("Nice app") + len("Works") + len("Good"))
+        self.assertEqual(self.tr.summary(), "번역 2건, 17자 보냄 (상한 20000자)")
 
     def test_korean_or_empty_is_not_sent(self):
-        for text in ["좋아요 잘 써요", "맥미니에서 iPhone으로 잘 돼요!", "", "★★★ 100%"]:
-            self.assertIsNone(self.tr.korean(text), text)
+        for parts in [["좋아요", "잘 써요"], ["", "맥미니에서 iPhone으로 잘 돼요!"], ["", ""], ["★★★", "100%"], []]:
+            self.assertIsNone(self.tr.korean(parts), parts)
+        self.assertEqual((self.calls, self.tokens), ([], []))
+        self.reply = google_reply(["좋아요"], "ko")
+        self.assertIsNone(self.tr.korean(["joayo"]))
+        self.reply = google_reply(["ok"], "en")
+        self.assertIsNone(self.tr.korean(["ok"]))                 # unchanged
+
+    def test_run_limit_leaves_the_rest_untranslated(self):
+        self.tr.limit = 12
+        self.reply = google_reply(["하나"])
+        self.assertEqual(self.tr.korean(["aaaaaaaaaa"]), "하나")   # 10
+        self.assertIsNone(self.tr.korean(["bbb"]))                 # 13 > 12
+        self.assertIsNone(self.tr.korean(["c"]))                   # stopped for the run
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.err.getvalue(),
+                         "번역 중단(이번 실행의 남은 리뷰는 원문만): 실행당 상한 12자 (TRANSLATE_CHAR_LIMIT)\n")
+
+    def test_limit_from_env(self):
+        self.assertEqual(translate.Translator.from_env({}).limit, 20_000)
+        tr = translate.Translator.from_env({"TRANSLATE_CHAR_LIMIT": " 500 ", "GOOGLE_PLAY_SA_KEY": "k"})
+        self.assertEqual((tr.limit, tr.raw_key), (500, "k"))
+        self.assertEqual(translate.Translator.from_env({"TRANSLATE_CHAR_LIMIT": "lots"}).limit, 20_000)
+        tr = translate.Translator.from_env({"TRANSLATE_CHAR_LIMIT": "0", "GOOGLE_PLAY_SA_KEY": "k"})
+        self.assertIsNone(tr.korean(["Hello"]))
         self.assertEqual(self.calls, [])
-        self.reply = google_reply("좋아요", "ko")
-        self.assertIsNone(self.tr.korean("joayo"))
 
-    def test_failures_leave_text_out_then_stop_trying(self):
-        self.reply = NetworkError("네트워크 오류: TimeoutError")
-        err = StringIO()
-        with redirect_stderr(err):
-            self.assertIsNone(self.tr.korean("one"))
-            self.reply = b"<html>"
-            self.assertIsNone(self.tr.korean("two"))
-            self.assertIsNone(self.tr.korean("three"))
+    def test_no_key_or_bad_key_stops_without_sending(self):
+        tr = translate.Translator("")
+        self.assertIsNone(tr.korean(["Hello"]))
+        tr = translate.Translator("bad")
+        self.assertIsNone(tr.korean(["Hello"]))
+        self.assertIsNone(tr.korean(["World"]))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.tokens, ["bad"])
+        self.assertEqual(self.err.getvalue(),
+                         "번역 중단(이번 실행의 남은 리뷰는 원문만): GOOGLE_PLAY_SA_KEY 없음\n"
+                         "번역 중단(이번 실행의 남은 리뷰는 원문만): 인증 실패: 인증 400 invalid_grant: 키 폐기·삭제됐는지 확인\n")
+
+    def test_forbidden_stops_at_once_without_googles_message(self):
+        self.reply = HttpError(403, json.dumps({"error": {
+            "code": 403, "message": "Cloud Translation API has not been used in project 123 before",
+            "status": "PERMISSION_DENIED", "details": [{"reason": "SERVICE_DISABLED"}]}}).encode())
+        self.assertIsNone(self.tr.korean(["one"]))
+        self.assertIsNone(self.tr.korean(["two"]))
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.err.getvalue(), "번역 중단(이번 실행의 남은 리뷰는 원문만): "
+                         "HTTP 403 PERMISSION_DENIED SERVICE_DISABLED: Cloud Translation API 사용 설정·결제 연결 확인\n")
+
+    def test_other_failures_stop_after_max(self):
+        self.reply = HttpError(429, b"")
+        self.assertIsNone(self.tr.korean(["one"]))
+        self.reply = b"<html>"
+        self.assertIsNone(self.tr.korean(["two"]))
+        self.assertIsNone(self.tr.korean(["three"]))
         self.assertEqual(len(self.calls), translate.MAX_FAILURES)
-        self.assertEqual(err.getvalue(), "번역 실패: 네트워크 오류: TimeoutError\n번역 실패: JSONDecodeError\n")
+        self.assertEqual(self.err.getvalue(), "번역 실패: HTTP 429\n번역 실패: 응답 형식 JSONDecodeError\n"
+                                              "번역 중단(이번 실행의 남은 리뷰는 원문만): 2번 실패\n")
+        self.assertNotIn("one", self.err.getvalue())
 
-    def test_parse_skips_non_text_segments(self):
-        data = [[["안녕. ", "Hi. ", None], ["잘 가", "Bye", None], [None, None, "annyeong"]], None, "en"]
-        self.assertEqual(translate.parse(data), ("안녕. 잘 가", "en"))
+    def test_parse_checks_the_count(self):
+        data = json.loads(google_reply(["가", "나"]))
+        self.assertEqual(translate.parse(data, 2), (["가", "나"], ["en", "en"]))
+        with self.assertRaises(ValueError):
+            translate.parse(data, 1)
 
 
 class MainTest(unittest.TestCase):
@@ -177,12 +243,14 @@ class MainTest(unittest.TestCase):
         self.translated = {}   # text → Korean; any other text fails to translate
 
         def call(url, data=None, **kw):
-            text = urllib.parse.parse_qs(data.decode())["q"][0]
+            text = "\n".join(json.loads(data)["q"])
             if text not in self.translated:
                 raise NetworkError("네트워크 오류: TimeoutError")
-            return google_reply(self.translated[text], "en")
-        for p in [mock.patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "c"}),
+            return google_reply(self.translated[text].split("\n"))
+        env = {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "c", "GOOGLE_PLAY_SA_KEY": "{key}"}
+        for p in [mock.patch.dict("os.environ", env),
                   mock.patch.object(translate, "call", call),
+                  mock.patch.object(translate, "_token", fake_token),
                   mock.patch.object(cli.telegram, "send", send),
                   mock.patch.object(cli.time, "sleep", lambda s: None)]:
             p.start()

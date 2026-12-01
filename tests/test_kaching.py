@@ -130,6 +130,8 @@ class GooglePlayTest(unittest.TestCase):
             "iss": "sa@x.iam", "scope": "https://www.googleapis.com/auth/devstorage.read_only",
             "aud": "https://oauth2.googleapis.com/token", "iat": 1000, "exp": 1600})
         RSA_KEY.public_key().verify(b64d(sig), f"{head}.{claims}".encode(), padding.PKCS1v15(), hashes.SHA256())
+        other = googleplay.make_assertion(email, key, now=1000, scope="https://x/scope")
+        self.assertEqual(json.loads(b64d(other.split(".")[1]))["scope"], "https://x/scope")
 
     def test_bad_key_is_a_store_error_without_the_key(self):
         for raw in ("not json", "{}", json.dumps({"client_email": "a", "private_key": "secret-ish"})):
