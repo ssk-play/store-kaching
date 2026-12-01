@@ -190,9 +190,9 @@ class MainTest(unittest.TestCase):
         self.a = [review("a1")]
         self.m = [review("m1", app="AirPair", territory="KR", title="", body="")]
 
-    def run_main(self, stores):
+    def run_main(self, stores, *flags):
         with mock.patch.object(cli, "STORES", stores), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-            return cli.main(["--state", str(self.state)])
+            return cli.main(["--state", str(self.state), *flags])
 
     def stores(self, a=None, m=None):
         return [fake_store("appstore", a or (lambda: self.a)), fake_store("msstore", m or (lambda: self.m))]
@@ -216,6 +216,30 @@ class MainTest(unittest.TestCase):
         self.translated = {"Great\nWorks": "훌륭함\n작동함"}
         self.run_main(self.stores())
         self.assertEqual(self.sent, ["[APPSTORE] AudioCast ★5 (USA)\nGreat\nWorks\n\n[MSSTORE] AirPair ★5 (KR)"])
+
+    def test_resend_sends_everything_with_translation_and_keeps_state(self):
+        self.run_main(self.stores())
+        before = self.state.read_text()
+        self.translated = {"Great\nWorks": "훌륭함\n작동함"}
+        self.a = [review("a1"), review("a2", date=D(2026, 11, 29))]   # a2 is new
+        self.assertEqual(self.run_main(self.stores(), "--resend"), 0)
+        self.assertEqual(self.sent[1], "[APPSTORE] AudioCast ★5 (USA)\nGreat\nWorks\n—\n훌륭함\n작동함\n\n"
+                                       "[APPSTORE] AudioCast ★5 (USA)\nGreat\nWorks\n—\n훌륭함\n작동함\n\n"
+                                       "[MSSTORE] AirPair ★5 (KR)")
+        self.assertEqual(self.state.read_text(), before)
+        self.run_main(self.stores())            # the next scheduled run sends only what is new
+        self.assertEqual(len(self.sent), 3)
+        self.assertIn("\n—\n", self.sent[2])
+        self.assertEqual(self.sent[2].count("[APPSTORE]"), 1)
+
+    def test_resend_neither_counts_nor_reports_failures(self):
+        self.run_main(self.stores())
+        before = self.state.read_text()
+        down = StoreError("인증 401")
+        for _ in range(3):
+            self.run_main(self.stores(m=down), "--resend")
+        self.assertEqual([t.count("[MSSTORE]") for t in self.sent[1:]], [0, 0, 0])
+        self.assertEqual(self.state.read_text(), before)
 
     def test_edit_is_sent_again_once(self):
         self.run_main(self.stores())

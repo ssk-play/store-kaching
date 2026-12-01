@@ -4,6 +4,9 @@
         query the stores and print the messages; no Telegram, no state written
     python -m kaching.reviews --state FILE
         send to Telegram (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID), then update FILE
+    python -m kaching.reviews --state FILE --resend
+        send every review the stores return now, sent before or not, and
+        leave FILE as it is (failures aren't counted or reported either)
 
 Every review the stores return that was not sent before goes out, including
 on the first run. A review whose text or rating changed since it was sent goes
@@ -30,7 +33,7 @@ from . import appstore, core, msstore, translate
 STORES = [appstore.STORE, msstore.STORE]
 
 
-def collect(env, state, now: dt.datetime) -> list[core.Outcome]:
+def collect(env, state, now: dt.datetime, resend: bool = False) -> list[core.Outcome]:
     outcomes = []
     for store in STORES:
         e = core.entry(state, store.key)
@@ -46,9 +49,9 @@ def collect(env, state, now: dt.datetime) -> list[core.Outcome]:
             traceback.print_exc()
             o.error = f"예상 못 한 오류 {type(ex).__name__}"
         if o.error:
-            o.alert = core.record_failure(e, now)
+            o.alert = core.record_failure(e, now) and not resend
         else:
-            o.changed = core.changes(o.reviews, e["seen"])
+            o.changed = core.changes(o.reviews, {} if resend else e["seen"])
             core.record_success(e, o.reviews, now.date())
         outcomes.append(o)
     return outcomes
@@ -84,13 +87,15 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true",
                     help="print the messages; don't send them or write state")
     ap.add_argument("--state", type=Path, help="JSON file of reviews already sent")
+    ap.add_argument("--resend", action="store_true",
+                    help="send every current review again; don't change the state")
     args = ap.parse_args(argv)
     if not args.dry_run and not args.state:
         ap.error("--state is required unless --dry-run")
 
     now = dt.datetime.now(dt.timezone.utc)
     state = core.load(args.state)
-    outcomes = collect(os.environ, state, now)
+    outcomes = collect(os.environ, state, now, args.resend)
     for o in outcomes:
         print(log_line(o))
     todo = items(outcomes, state, now.date(), translate.Translator().korean)
@@ -124,7 +129,10 @@ def main(argv=None) -> int:
             for i in idx:
                 todo[i][1]()
         print(f"텔레그램 메시지 {sent}/{len(messages)}개 보냄")
-    core.save(args.state, state)
+    if args.resend:
+        print("resend: 상태는 그대로 둔다")
+    else:
+        core.save(args.state, state)
     return status
 
 
