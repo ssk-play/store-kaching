@@ -1,0 +1,84 @@
+name: reviews
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write   # keepalive step below
+
+concurrency:
+  group: reviews
+  cancel-in-progress: false
+
+jobs:
+  reviews:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # Review IDs already sent (reviews are public) and failure streaks.
+      # Cache keys are immutable, so a changed state is saved under a new key
+      # and the next run restores the newest by prefix.
+      - name: Restore state
+        uses: actions/cache/restore@v6
+        with:
+          path: .state/reviews.json
+          key: reviews-state-${{ github.run_id }}
+          restore-keys: reviews-state-
+
+      - name: State before
+        id: before
+        run: echo "sum=$(sha256sum .state/reviews.json 2>/dev/null | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      # Prints counts and failure reasons only.
+      - name: Send new reviews
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          # A separate chat for reviews if set, else the sales digest's.
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_REVIEWS_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          MS_TENANT_ID: ${{ secrets.MS_TENANT_ID }}
+          MS_CLIENT_ID: ${{ secrets.MS_CLIENT_ID }}
+          MS_CLIENT_SECRET: ${{ secrets.MS_CLIENT_SECRET }}
+        run: python -m kaching.reviews --state .state/reviews.json
+
+      - name: State after
+        id: after
+        if: always()
+        run: echo "sum=$(sha256sum .state/reviews.json 2>/dev/null | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      # Saved only when it changed (most runs find nothing new), and also
+      # after a Telegram failure: what did go out must not go out again.
+      - name: Save state
+        if: always() && steps.after.outputs.sum != '' && steps.after.outputs.sum != steps.before.outputs.sum
+        uses: actions/cache/save@v6
+        with:
+          path: .state/reviews.json
+          key: reviews-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # GitHub disables scheduled workflows of a public repo after 60 days
+      # without repository activity. Re-enabling resets that clock; once a day
+      # (the 00 UTC hour) is plenty.
+      - name: Keep schedule alive
+        if: always() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(date -u +%H)" = 00 ]; then
+            gh api -X PUT "repos/${{ github.repository }}/actions/workflows/reviews.yml/enable"
+          fi

@@ -45,7 +45,7 @@ def make_token(key_id: str, issuer: str, pem: str, now: float | None = None) -> 
     return signing_input + "." + _b64(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
 
 
-def _reason(e: HttpError) -> str:
+def _reason(e: HttpError, need: str = "Sales") -> str:
     try:
         err = json.loads(e.text())["errors"][0]
         code = err.get("code", "")
@@ -55,7 +55,7 @@ def _reason(e: HttpError) -> str:
     if e.code == 401:
         return f"인증 {tag}: 키 폐기·만료 또는 ASC_KEY_ID·ASC_ISSUER_ID 확인"
     if e.code == 403:
-        return f"권한 {tag}: 키 역할에 Sales 권한 필요"
+        return f"권한 {tag}: 키 역할에 {need} 권한 필요"
     return f"HTTP {tag}"
 
 

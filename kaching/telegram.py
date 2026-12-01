@@ -7,14 +7,15 @@ from .http import HttpError, call
 LIMIT = 4096
 
 
-def send(bot_token: str, chat_id: str, text: str) -> None:
-    """Send `text` as a fixed-width block, so its columns line up."""
+def send(bot_token: str, chat_id: str, text: str, pre: bool = True) -> None:
+    """Send `text` as a fixed-width block, so its columns line up, or as
+    plain text (no markup parsed) when `pre` is False."""
     if len(text) > LIMIT - 20:   # the limit counts text after entity parsing
         text = text[:LIMIT - 22] + "\n…"
-    body = urllib.parse.urlencode({
-        "chat_id": chat_id, "text": f"<pre>{html.escape(text, quote=False)}</pre>",
-        "parse_mode": "HTML", "disable_web_page_preview": "true",
-    }).encode()
+    fields = {"chat_id": chat_id, "text": text, "disable_web_page_preview": "true"}
+    if pre:
+        fields.update(text=f"<pre>{html.escape(text, quote=False)}</pre>", parse_mode="HTML")
+    body = urllib.parse.urlencode(fields).encode()
     try:
         resp = json.loads(call(f"https://api.telegram.org/bot{bot_token}/sendMessage",
                                data=body, timeout=30, tries=3))

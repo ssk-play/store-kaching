@@ -1,6 +1,7 @@
 # store-kaching
 
-Daily sales digest for App Store, Microsoft Store and Google Play, sent to Telegram.
+Daily sales digest for App Store, Microsoft Store and Google Play, and new App Store and
+Microsoft Store reviews, sent to Telegram.
 
 GitHub Actions가 매일 00:00 UTC에 각 스토어를 조회해, **새로 집계된 날짜**의 판매를
 텔레그램 한 메시지로 보낸다. 이미 보낸 날짜는 다시 보내지 않는다.
@@ -78,16 +79,54 @@ Actions에서 `daily sales` 워크플로를 수동 실행(Run workflow)할 때 `
 공개 저장소의 예약 워크플로는 60일 동안 저장소 활동이 없으면 GitHub이 꺼 버리므로, 매 예약 실행 끝에 워크플로를
 다시 활성화하는 API를 호출해 그 시계를 되돌린다.
 
+## 리뷰 알림
+
+`reviews` 워크플로가 10분마다 App Store와 Microsoft Store의 리뷰를 조회해, 아직 보내지 않은 리뷰를
+텔레그램으로 보낸다. 한 번에 여러 개면 4096자 안에서 묶어 보낸다.
+
+```
+[App Store] AudioCast ★4 (USA)
+제목
+본문
+
+[MS Store] AudioCast ★5 (KR) 1.7.4
+```
+
+| 스토어 | 데이터 | 비고 |
+| --- | --- | --- |
+| App Store | `GET /v1/apps` → 앱마다 `customerReviews?sort=-createdDate` 첫 페이지(최신 200개) | 글이 있는 리뷰만 나온다. 앱 버전은 API에 없어 생략. 국가는 3글자 코드. 키 역할에 Customer Support(또는 App Manager·Admin) 필요 |
+| Microsoft Store | Store analytics `reviews` (계정의 모든 앱, 최근 60일) | 별점만 남긴 리뷰도 나온다(제목·본문 없이 머리줄만). 1~3일 늦게 잡힌다 |
+
+Google Play 리뷰는 Play Console 메일로 이미 오므로 넣지 않았다.
+
+- 앱 목록은 매번 API로 조회한다. 앱을 새로 내면 따로 설정할 것이 없다.
+- 첫 실행(상태 없음)에는 API가 돌려주는 리뷰를 전부 보낸다. 그 뒤로는 새 리뷰만.
+- **수정된 리뷰**: 스토어는 수정돼도 같은 리뷰 ID를 쓴다. 보낸 리뷰마다 별점·제목·본문의 지문을 저장해 두고,
+  같은 ID의 내용이 바뀌면 머리줄 끝에 `(수정)`을 붙여 한 번 더 보낸다. 내용이 같으면(답글이 달리거나
+  도움돼요 수가 바뀌는 등) 다시 보내지 않는다.
+- **실패**: 한 스토어가 실패해도 다른 스토어는 보낸다. 일시적 오류로 울리지 않게 2회 연속 실패부터
+  `[MS Store] 리뷰 조회 실패: 사유 (2026-12-01 09:10 UTC부터)`를 보내고, 이어지는 동안은 하루(UTC) 1회만 보낸다.
+  10분마다 도는 워크플로라 스토어 실패로는 실행을 실패 처리하지 않는다(매번 GitHub 실패 메일이 가므로).
+  텔레그램 발송이 실패할 때만 실행이 실패하고, 보내지 못한 리뷰는 다음 실행에서 보낸다.
+- **상태**: `actions/cache`의 `.state/reviews.json`. 스토어별로 보낸 리뷰 ID·지문·날짜와 실패 정보만 있다
+  (리뷰는 공개 정보). 내용이 바뀐 실행에서만 새로 저장한다. 400일 넘게 지나 스토어가 더 이상 돌려주지 않는 ID는 지운다.
+  캐시를 잃으면 첫 실행처럼 API가 돌려주는 리뷰를 다시 다 보낸다 — 10분마다 쓰여서 7일 미사용 만료에는 걸리지 않는다.
+- 겹쳐 실행되지 않게 `concurrency`로 묶고, 예약 실행은 하루 한 번 워크플로를 다시 활성화해 60일 비활성 정지를 막는다.
+- 텔레그램은 `TELEGRAM_REVIEWS_CHAT_ID`가 있으면 그 채팅으로, 없으면 매출 digest와 같은 `TELEGRAM_CHAT_ID`로 보낸다.
+
+로컬: `.venv/bin/python -m kaching.reviews --dry-run [--state FILE]` (ASC·MS 환경변수는 아래와 같다. `ASC_VENDOR_NUMBER`는 필요 없다).
+
 ## Secrets
 
 | 이름 | 값 |
 | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | 텔레그램 봇 토큰 |
 | `TELEGRAM_CHAT_ID` | 보낼 채팅 ID |
+| `TELEGRAM_REVIEWS_CHAT_ID` | (선택) 리뷰 알림만 다른 채팅으로 보낼 때 그 채팅 ID |
 | `ASC_KEY_ID` | App Store Connect API 키 ID |
 | `ASC_ISSUER_ID` | App Store Connect issuer ID |
 | `ASC_VENDOR_NUMBER` | Sales and Trends 공급업체 번호 |
-| `ASC_PRIVATE_KEY` | `AuthKey_<키 ID>.p8` 파일 내용 전체 (PEM). 키 역할에 Sales 권한 필요 |
+| `ASC_PRIVATE_KEY` | `AuthKey_<키 ID>.p8` 파일 내용 전체 (PEM). 키 역할에 Sales 권한 필요, 리뷰 알림은 Customer Support 권한도 |
 | `MS_TENANT_ID` | Entra 테넌트 ID |
 | `MS_CLIENT_ID` | Partner Center에 연결된 앱 등록의 클라이언트 ID |
 | `MS_CLIENT_SECRET` | 그 앱 등록의 클라이언트 시크릿 값 |
