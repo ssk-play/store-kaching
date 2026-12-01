@@ -1,19 +1,23 @@
 import base64
+import csv
 import datetime as dt
 import io
 import json
 import tempfile
 import unittest
+import urllib.parse
+import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, utils
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
 
 import kaching.__main__ as cli
-from kaching import appstore, msstore
+from kaching import appstore, googleplay, msstore
 from kaching.fx import Rates
+from kaching.http import HttpError
 from kaching.model import Fetched, Sale, Store, StoreError
 from kaching.report import Outcome, message, money, new_dates
 
@@ -83,6 +87,140 @@ class MsStoreParseTest(unittest.TestCase):
         ]
         self.assertEqual(msstore.parse(rows, "AudioCast", D(2026, 11, 29)),
                          [Sale(D(2026, 11, 29), "AudioCast", "Pro", 2, 5.5, "USD")])
+
+
+PLAY_COLS = ["Order Number", "Order Charged Date", "Order Charged Timestamp", "Financial Status",
+             "Product Title", "Package ID", "Product Type", "SKU ID", "Currency of Sale",
+             "Item Price", "Taxes Collected", "Charged Amount", "Base Plan or Purchase Option ID"]
+
+
+def play_csv(*rows):
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(PLAY_COLS)
+    for r in rows:
+        w.writerow(r)
+    return out.getvalue()
+
+
+def play_zip(text, encoding="utf-8"):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("salesreport_202611.csv", text.encode(encoding))
+    return buf.getvalue()
+
+
+RSA_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+SA_KEY = json.dumps({"client_email": "sa@x.iam", "private_key": RSA_KEY.private_bytes(
+    serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()})
+
+
+class GooglePlayTest(unittest.TestCase):
+    def test_rs256_assertion_verifies(self):
+        email, key = googleplay.read_key(SA_KEY)
+        token = googleplay.make_assertion(email, key, now=1000)
+        head, claims, sig = token.split(".")
+        self.assertEqual(json.loads(b64d(head)), {"alg": "RS256", "typ": "JWT"})
+        self.assertEqual(json.loads(b64d(claims)), {
+            "iss": "sa@x.iam", "scope": "https://www.googleapis.com/auth/devstorage.read_only",
+            "aud": "https://oauth2.googleapis.com/token", "iat": 1000, "exp": 1600})
+        RSA_KEY.public_key().verify(b64d(sig), f"{head}.{claims}".encode(), padding.PKCS1v15(), hashes.SHA256())
+
+    def test_bad_key_is_a_store_error_without_the_key(self):
+        for raw in ("not json", "{}", json.dumps({"client_email": "a", "private_key": "secret-ish"})):
+            with self.assertRaises(StoreError) as cm:
+                googleplay.read_key(raw)
+            self.assertNotIn("secret-ish", str(cm.exception))
+
+    def test_month_names_cover_previous_month(self):
+        self.assertEqual(googleplay.month_names(D(2026, 1, 3)),
+                         ["sales/salesreport_202512.zip", "sales/salesreport_202601.zip"])
+
+    def test_split_title(self):
+        cases = {
+            "Premium (AirPlay Touch)": ("AirPlay Touch", "Premium"),
+            "AudioCast Premium (AudioCast: Wireless PC Audio)": ("AudioCast", "Premium"),
+            "Oh My Printer Pro (Lifetime, sale) (Oh My Printer: Virtual Printer)":
+                ("Oh My Printer", "Pro (Lifetime, sale)"),
+            "1,000 Credits (Game Creator - monogame.cc)": ("Game Creator", "1,000 Credits"),
+            "No app part": ("pkg", "No app part"),
+            "(Only App)": ("pkg", "(Only App)"),
+        }
+        for title, want in cases.items():
+            self.assertEqual(googleplay.split_title(title, "pkg"), want, title)
+
+    def test_parse_charges_refunds_and_window(self):
+        text = play_csv(
+            ["GPA.1", "2026-11-29", "1", "Charged", "Premium (AirPlay Touch)", "com.apt",
+             "One-time product", "premium", "COP", "26,000.00", "0.00", "26,000.00", "premium"],
+            ["GPA.1", "2026-11-29", "1", "Refund", "Premium (AirPlay Touch)", "com.apt",
+             "One-time product", "premium", "COP", "26,000.00", "0.00", "-26,000.00", "premium"],
+            ["GPA.2", "2026-11-29", "2", "Charged", "AudioCast Premium (AudioCast: X)", "audio.cast",
+             "Subscription", "premium_yearly", "USD", "19.99", "1.60", "21.59", "yearly"],
+            ["GPA.3", "2026-11-28", "3", "Partial refund", "Pro · Monthly (Caster)", "c",
+             "Subscription", "pro_monthly", "EUR", "2.00", "-0.10", "-0.50", "monthly"],
+            ["GPA.4", "2026-11-10", "4", "Charged", "Old (A)", "a", "One-time product", "old", "USD",
+             "1.00", "0", "1.00", ""],
+            ["GPA.5", "2026-11-28", "5", "Charged", "Free (A)", "a", "One-time product", "f", "USD",
+             "0", "0", "0.00", ""],
+        )
+        self.assertEqual(googleplay.parse(text, since=D(2026, 11, 17)), [
+            Sale(D(2026, 11, 29), "AirPlay Touch", "Premium", 1, 26000.0, "COP"),
+            Sale(D(2026, 11, 29), "AirPlay Touch", "Premium", -1, -26000.0, "COP"),
+            Sale(D(2026, 11, 29), "AudioCast", "Premium · yearly", 1, 21.59, "USD"),
+            Sale(D(2026, 11, 28), "Caster", "Pro · Monthly", 0, -0.5, "EUR"),
+        ])
+
+    def test_changed_columns_fail_loudly(self):
+        with self.assertRaises(StoreError) as cm:
+            googleplay.parse("Order Number,Charged Date,Amount\nGPA.1,2026-11-29,1.00\n", D(2026, 11, 1))
+        self.assertIn("Order Charged Date", str(cm.exception))
+
+    def test_unzip_utf8_and_utf16(self):
+        text = play_csv(["GPA.1", "2026-11-29", "1", "Charged", "P (A)", "a", "", "s", "KRW",
+                         "1,000", "0", "1,000", ""])
+        for enc in ("utf-8-sig", "utf-16"):
+            self.assertEqual(googleplay.unzip_csv(play_zip(text, enc)), text, enc)
+        with self.assertRaises(StoreError):
+            googleplay.unzip_csv(b"not a zip")
+
+    def test_fetch_reads_both_months_and_settles_from_write_time(self):
+        nov = play_csv(
+            ["GPA.1", "2026-11-29", "1", "Charged", "P (A)", "a", "", "s", "USD", "1", "0", "1.00", ""],
+            ["GPA.2", "2026-11-30", "2", "Charged", "P (A)", "a", "", "s", "USD", "1", "0", "1.00", ""])
+        objects = {"sales/salesreport_202611.zip": ({"updated": "2026-12-01T05:00:10.927Z"}, play_zip(nov))}
+        seen = []
+
+        def fake_call(url, data=None, headers=None, **kw):
+            if url == googleplay.TOKEN_URL:
+                return b'{"access_token": "tok"}'
+            self.assertEqual(headers, {"Authorization": "Bearer tok"})
+            seen.append(url)
+            name = urllib.parse.unquote(url.split("/o/")[1].split("?")[0])
+            if name not in objects:
+                raise HttpError(404, b"")
+            meta, body = objects[name]
+            return body if url.endswith("?alt=media") else json.dumps(meta).encode()
+
+        env = {"GOOGLE_PLAY_SA_KEY": SA_KEY,
+               "PLAY_REPORTS_BUCKET": "gs://pubsite_prod_x/"}
+        with mock.patch.object(googleplay, "call", fake_call):
+            f = googleplay.fetch(env, D(2026, 12, 1))
+        self.assertEqual(f.through, D(2026, 11, 29))   # written 12-01, settles 2 days
+        self.assertEqual([s.date for s in f.sales], [D(2026, 11, 29), D(2026, 11, 30)])
+        self.assertTrue(all("/b/pubsite_prod_x/o/sales%2Fsalesreport_" in u for u in seen))
+        self.assertEqual(new_dates(f, set()), (D(2026, 11, 29),))   # 11-30 waits
+
+        objects.clear()
+        with mock.patch.object(googleplay, "call", fake_call), self.assertRaises(StoreError):
+            googleplay.fetch(env, D(2026, 12, 1))
+
+    def test_auth_failure_reason(self):
+        def fake_call(url, **kw):
+            raise HttpError(400, b'{"error": "invalid_grant", "error_description": "Invalid JWT"}')
+        with mock.patch.object(googleplay, "call", fake_call), self.assertRaises(StoreError) as cm:
+            googleplay._token(SA_KEY)
+        self.assertEqual(str(cm.exception), "인증 400 invalid_grant: 키 폐기·삭제됐는지 확인")
 
 
 class ReportTest(unittest.TestCase):

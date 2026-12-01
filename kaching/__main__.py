@@ -17,12 +17,12 @@ import sys
 import traceback
 from pathlib import Path
 
-from . import appstore, fx, msstore, state as statefile, telegram
+from . import appstore, fx, googleplay, msstore, state as statefile, telegram
 from .model import StoreError
 from .report import Outcome, message, new_dates, sale_dates
 
-# Message order. Adding a store (Google Play) = a module with a STORE, listed here.
-STORES = [appstore.STORE, msstore.STORE]
+# Message order. Adding a store = a module with a STORE, listed here.
+STORES = [appstore.STORE, msstore.STORE, googleplay.STORE]
 
 
 def collect(env, state, today):

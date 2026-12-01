@@ -19,6 +19,13 @@ GitHub Actions가 매일 00:00 UTC에 각 스토어를 조회해, **새로 집�
 새 집계 없음(11-29까지 반영)
 최근 7일(11-23~11-29) 1건 $2.99
 
+[Google Play] 결제액(수수료·세금 차감 전), USD 환산
+11-29
+· MyApp / Premium 2건 ≈$17.30
+· MyApp / Pro · monthly 3건(환불 1) ≈$5.90
+합계 5건(환불 1) ≈$23.20
+최근 7일(11-23~11-29) 14건 ≈$61.20
+
 환율 open.er-api.com 12-01 기준
 ```
 (숫자는 예시)
@@ -29,11 +36,15 @@ GitHub Actions가 매일 00:00 UTC에 각 스토어를 조회해, **새로 집�
 | --- | --- | --- | --- |
 | App Store | App Store Connect `salesReports` (DAILY / SALES / SUMMARY 1_1) | 개발자 수익금(`Developer Proceeds` × `Units`). 통화가 섞여서 USD로 환산 | 약 1일. 아직 없는 날은 404 |
 | Microsoft Store | Store analytics `inappacquisitions` (계정의 모든 앱) | 고객 결제액 `purchasePriceUSDAmount` (USD, 수수료 15% 전) | 약 2일. 2일 이상 지난 날만 센다 |
-| Google Play | 2단계 | | |
+| Google Play | Cloud Storage의 예상 판매 실적 보고서 `sales/salesreport_YYYYMM.zip` (이번 달 + 전월) | 구매자 결제액 `Charged Amount` (구글 수수료·세금 차감 전). 통화가 섞여서 USD로 환산 | 수 일. 파일이 기록된 날보다 2일 이상 앞선 날만 센다 |
 
-- App Store 환산 환율은 [ExchangeRate-API](https://www.exchangerate-api.com)의 무료 엔드포인트
+- App Store·Google Play 환산 환율은 [ExchangeRate-API](https://www.exchangerate-api.com)의 무료 엔드포인트
   (`open.er-api.com`, 하루 1회 갱신)를 쓰고 메시지에 출처를 적는다. 환율을 못 받으면 통화별 금액을 그대로 보여 준다.
 - 환불은 건수·금액 모두 음수로 합산되고, 건수 옆에 `(환불 n)`으로 표시된다.
+- Google Play: 월별 파일은 하루 한 번쯤 통째로 다시 쓰이고 최근 주문이 며칠 늦게 붙기도 해서, 파일이 마지막으로 기록된 날의
+  2일 전까지만 반영된 것으로 본다. 월말 며칠은 다음 달에 전월 파일로 들어오므로 전월 파일도 함께 읽는다.
+  환불 행은 원래 주문의 결제일로 들어오므로 이미 보낸 날짜라면 "최근 7일" 줄에만 반영된다. 부분 환불은 금액만 뺀다.
+  상품은 `Product Title`의 `상품명 (앱 이름)`에서 나누고, 구독은 같은 제목의 월간·연간이 섞이지 않게 기본 요금제 ID를 붙인다.
 - "최근 7일"은 스토어별로 데이터가 반영된 마지막 날까지의 7일이다. 이미 보낸 날짜에 나중에 생긴 정정은 날짜별 줄로 다시 보내지 않지만 이 줄에는 반영된다.
 
 ## 실패 처리
@@ -73,6 +84,8 @@ GitHub Actions가 매일 00:00 UTC에 각 스토어를 조회해, **새로 집�
 | `MS_TENANT_ID` | Entra 테넌트 ID |
 | `MS_CLIENT_ID` | Partner Center에 연결된 앱 등록의 클라이언트 ID |
 | `MS_CLIENT_SECRET` | 그 앱 등록의 클라이언트 시크릿 값 |
+| `GOOGLE_PLAY_SA_KEY` | 서비스 계정 JSON 키 파일 내용 전체. Play Console에서 그 계정에 재무 데이터 보기 권한 필요 |
+| `PLAY_REPORTS_BUCKET` | 보고서 버킷 이름 (`pubsite_prod_...`, Play Console 다운로드 보고서 화면의 Cloud Storage URI) |
 
 ## 로컬 실행
 
@@ -81,13 +94,14 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 export ASC_KEY_ID=... ASC_ISSUER_ID=... ASC_VENDOR_NUMBER=...
 export ASC_PRIVATE_KEY="$(cat ~/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8)"
 export MS_TENANT_ID=... MS_CLIENT_ID=... MS_CLIENT_SECRET=...
+export GOOGLE_PLAY_SA_KEY="$(cat path/to/service-account.json)" PLAY_REPORTS_BUCKET=...
 
 .venv/bin/python -m kaching --dry-run                 # 조회해서 메시지만 출력 (발송·상태 저장 없음)
 .venv/bin/python -m kaching --dry-run --state FILE    # FILE 기준으로 무엇이 새로운지 보기
 .venv/bin/python -m unittest discover -s tests        # 테스트
 ```
 
-## 스토어 추가 (Google Play)
+## 스토어 추가
 
 `kaching/<store>.py`에 `fetch(env, today) -> Fetched`와 `STORE = Store(...)`를 만들고
 `kaching/__main__.py`의 `STORES`에 넣는다. 필요한 secret은 `Store.env`에 적고 워크플로의 `env:`에 추가한다.
