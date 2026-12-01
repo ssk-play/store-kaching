@@ -11,7 +11,8 @@ from unittest import mock
 import kaching.reviews.__main__ as cli
 from kaching import telegram
 from kaching.model import StoreError
-from kaching.reviews import appstore, core, msstore
+from kaching.http import NetworkError
+from kaching.reviews import appstore, core, msstore, translate
 from kaching.reviews.model import Review, ReviewStore
 
 D = dt.date
@@ -58,6 +59,9 @@ class CoreTest(unittest.TestCase):
                          "[App Store] AudioCast ★4 (USA) 1.7.5\nGreat\nWorks")
         self.assertEqual(core.review_text(self.STORE, review(title="", body="", territory=""), True),
                          "[App Store] AudioCast ★5 (수정)")
+        self.assertEqual(core.review_text(self.STORE, review(title="Ótimo", body="Funciona"), False,
+                                          "훌륭함\n작동함"),
+                         "[App Store] AudioCast ★5 (USA)\nÓtimo\nFunciona\n—\n훌륭함\n작동함")
 
     def test_changes_new_and_edited_oldest_first(self):
         old, new = review("a", date=D(2026, 11, 1)), review("b", date=D(2026, 11, 2))
@@ -111,6 +115,56 @@ def fake_store(key, result):
     return ReviewStore(key, key.upper(), (), fetch)
 
 
+def google_reply(text, source):
+    """A translate_a/single reply, as JSON bytes."""
+    return json.dumps([[[text, "orig", None, None, 10]], None, source]).encode()
+
+
+class TranslateTest(unittest.TestCase):
+    def setUp(self):
+        self.calls, self.reply = [], google_reply("좋은 앱\n잘 된다", "en")
+
+        def call(url, data=None, **kw):
+            self.calls.append((url, urllib.parse.parse_qs(data.decode())))
+            if isinstance(self.reply, Exception):
+                raise self.reply
+            return self.reply
+        p = mock.patch.object(translate, "call", call)
+        p.start()
+        self.addCleanup(p.stop)
+        self.tr = translate.Translator()
+
+    def test_translates_with_post_and_auto_detect(self):
+        with redirect_stderr(StringIO()):
+            self.assertEqual(self.tr.korean("Nice app\nWorks"), "좋은 앱\n잘 된다")
+        url, form = self.calls[0]
+        self.assertIn("sl=auto", url)
+        self.assertIn("tl=ko", url)
+        self.assertEqual(form, {"q": ["Nice app\nWorks"]})
+
+    def test_korean_or_empty_is_not_sent(self):
+        for text in ["좋아요 잘 써요", "맥미니에서 iPhone으로 잘 돼요!", "", "★★★ 100%"]:
+            self.assertIsNone(self.tr.korean(text), text)
+        self.assertEqual(self.calls, [])
+        self.reply = google_reply("좋아요", "ko")
+        self.assertIsNone(self.tr.korean("joayo"))
+
+    def test_failures_leave_text_out_then_stop_trying(self):
+        self.reply = NetworkError("네트워크 오류: TimeoutError")
+        err = StringIO()
+        with redirect_stderr(err):
+            self.assertIsNone(self.tr.korean("one"))
+            self.reply = b"<html>"
+            self.assertIsNone(self.tr.korean("two"))
+            self.assertIsNone(self.tr.korean("three"))
+        self.assertEqual(len(self.calls), translate.MAX_FAILURES)
+        self.assertEqual(err.getvalue(), "번역 실패: 네트워크 오류: TimeoutError\n번역 실패: JSONDecodeError\n")
+
+    def test_parse_skips_non_text_segments(self):
+        data = [[["안녕. ", "Hi. ", None], ["잘 가", "Bye", None], [None, None, "annyeong"]], None, "en"]
+        self.assertEqual(translate.parse(data), ("안녕. 잘 가", "en"))
+
+
 class MainTest(unittest.TestCase):
     def setUp(self):
         self.state = Path(tempfile.mkdtemp()) / "reviews.json"
@@ -120,7 +174,15 @@ class MainTest(unittest.TestCase):
             if self.fail_send:
                 raise RuntimeError("Telegram sendMessage HTTP 502")
             self.sent.append(text)
+        self.translated = {}   # text → Korean; any other text fails to translate
+
+        def call(url, data=None, **kw):
+            text = urllib.parse.parse_qs(data.decode())["q"][0]
+            if text not in self.translated:
+                raise NetworkError("네트워크 오류: TimeoutError")
+            return google_reply(self.translated[text], "en")
         for p in [mock.patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "c"}),
+                  mock.patch.object(translate, "call", call),
                   mock.patch.object(cli.telegram, "send", send),
                   mock.patch.object(cli.time, "sleep", lambda s: None)]:
             p.start()
@@ -140,6 +202,20 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.sent, ["[APPSTORE] AudioCast ★5 (USA)\nGreat\nWorks\n\n[MSSTORE] AirPair ★5 (KR)"])
         self.run_main(self.stores())
         self.assertEqual(len(self.sent), 1)
+
+    def test_translation_follows_original_and_is_not_resent(self):
+        self.translated = {"Great\nWorks": "훌륭함\n작동함"}
+        self.run_main(self.stores())
+        self.assertEqual(self.sent, ["[APPSTORE] AudioCast ★5 (USA)\nGreat\nWorks\n—\n훌륭함\n작동함"
+                                     "\n\n[MSSTORE] AirPair ★5 (KR)"])
+        self.run_main(self.stores())
+        self.assertEqual(len(self.sent), 1)
+
+    def test_reviews_sent_untranslated_are_not_resent_translated(self):
+        self.run_main(self.stores())                       # translator down
+        self.translated = {"Great\nWorks": "훌륭함\n작동함"}
+        self.run_main(self.stores())
+        self.assertEqual(self.sent, ["[APPSTORE] AudioCast ★5 (USA)\nGreat\nWorks\n\n[MSSTORE] AirPair ★5 (KR)"])
 
     def test_edit_is_sent_again_once(self):
         self.run_main(self.stores())

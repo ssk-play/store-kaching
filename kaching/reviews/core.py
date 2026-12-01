@@ -86,10 +86,13 @@ def mark_sent(e: dict, review: Review) -> None:
     e["seen"][review.id] = {"h": review.digest(), "d": review.date.isoformat()}
 
 
-def review_text(store: ReviewStore, r: Review, edited: bool) -> str:
+def review_text(store: ReviewStore, r: Review, edited: bool, korean: str | None = None) -> str:
     """[App Store] AudioCast ★4 (USA) 1.7.5 (수정)
     Title
-    Body"""
+    Body
+    —
+    제목 번역
+    본문 번역       (`korean`, when given)"""
     head = f"[{store.title}] {r.app} ★{r.rating}"
     if r.territory:
         head += f" ({r.territory})"
@@ -97,7 +100,7 @@ def review_text(store: ReviewStore, r: Review, edited: bool) -> str:
         head += f" {r.version}"
     if edited:
         head += " (수정)"
-    return "\n".join(x for x in (head, r.title, r.body) if x)
+    return "\n".join(x for x in (head, r.title, r.body, korean and "—\n" + korean) if x)
 
 
 def failure_text(store: ReviewStore, reason: str, since: str) -> str:

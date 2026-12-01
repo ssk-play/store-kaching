@@ -7,7 +7,9 @@
 
 Every review the stores return that was not sent before goes out, including
 on the first run. A review whose text or rating changed since it was sent goes
-out again marked "(수정)". A store that fails doesn't stop the others; it is
+out again marked "(수정)". Each comes with a Korean translation of its title
+and body, unless it is in Korean already or the translator fails (then the
+original goes alone). A store that fails doesn't stop the others; it is
 reported once it failed ALERT_AFTER runs in a row, then at most once a day.
 The run exits 0 even then (it runs every 10 minutes, and a failed run would
 mail the owner each time); it exits 2 only when Telegram can't be reached.
@@ -22,7 +24,7 @@ from pathlib import Path
 
 from .. import telegram
 from ..model import StoreError
-from . import appstore, core, msstore
+from . import appstore, core, msstore, translate
 
 # Message order. Adding a store = a module with a STORE, listed here.
 STORES = [appstore.STORE, msstore.STORE]
@@ -52,13 +54,15 @@ def collect(env, state, now: dt.datetime) -> list[core.Outcome]:
     return outcomes
 
 
-def items(outcomes, state, today: dt.date):
-    """(text, on_sent) for each review and failure report, in message order."""
+def items(outcomes, state, today: dt.date, korean=lambda text: None):
+    """(text, on_sent) for each review and failure report, in message order.
+    `korean` translates a review's title and body (None: no translation)."""
     out = []
     for o in outcomes:
         e = core.entry(state, o.store.key)
         for review, edited in o.changed:
-            out.append((core.review_text(o.store, review, edited),
+            ko = korean("\n".join(x for x in (review.title, review.body) if x))
+            out.append((core.review_text(o.store, review, edited, ko),
                         lambda e=e, r=review: core.mark_sent(e, r)))
     for o in outcomes:
         if o.alert:
@@ -89,7 +93,7 @@ def main(argv=None) -> int:
     outcomes = collect(os.environ, state, now)
     for o in outcomes:
         print(log_line(o))
-    todo = items(outcomes, state, now.date())
+    todo = items(outcomes, state, now.date(), translate.Translator().korean)
     messages = core.pack([text for text, _ in todo])
 
     if args.dry_run:
