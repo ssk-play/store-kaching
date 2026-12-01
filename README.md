@@ -122,6 +122,10 @@ Google Play 리뷰는 Play Console 메일로 이미 오므로 넣지 않았다.
 - 겹쳐 실행되지 않게 `concurrency`로 묶고, 예약 실행은 하루 한 번 워크플로를 다시 활성화해 60일 비활성 정지를 막는다.
 - 텔레그램은 `TELEGRAM_REVIEWS_CHAT_ID`가 있으면 그 채팅으로, 없으면 매출 digest와 같은 `TELEGRAM_CHAT_ID`로 보낸다.
 
+- **다시 보내기**: Actions에서 `reviews`를 수동 실행(`workflow_dispatch`)할 때 `resend`를 켜면, 상태와 무관하게
+  API가 지금 돌려주는 리뷰를 전부(번역 포함) 다시 보낸다. 상태는 읽기만 하고 쓰지 않으므로 다음 예약 실행은
+  평소대로 새 리뷰만 보낸다. 이 실행에서는 스토어 실패를 세거나 알리지 않는다(로그에만 남는다).
+
 로컬: `.venv/bin/python -m kaching.reviews --dry-run [--state FILE]` (ASC·MS 환경변수는 아래와 같다. `ASC_VENDOR_NUMBER`는 필요 없다).
 
 ## Secrets

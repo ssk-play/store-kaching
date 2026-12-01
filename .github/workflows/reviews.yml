@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "*/10 * * * *"
   workflow_dispatch:
+    inputs:
+      resend:
+        description: "Send every current review again (state is left as it is)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -55,7 +60,13 @@ jobs:
           MS_TENANT_ID: ${{ secrets.MS_TENANT_ID }}
           MS_CLIENT_ID: ${{ secrets.MS_CLIENT_ID }}
           MS_CLIENT_SECRET: ${{ secrets.MS_CLIENT_SECRET }}
-        run: python -m kaching.reviews --state .state/reviews.json
+          RESEND: ${{ inputs.resend }}   # empty on scheduled runs
+        run: |
+          if [ "$RESEND" = true ]; then
+            python -m kaching.reviews --state .state/reviews.json --resend
+          else
+            python -m kaching.reviews --state .state/reviews.json
+          fi
 
       - name: State after
         id: after
