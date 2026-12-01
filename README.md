@@ -107,11 +107,21 @@ Google Play 리뷰는 Play Console 메일로 이미 오므로 넣지 않았다.
 - **수정된 리뷰**: 스토어는 수정돼도 같은 리뷰 ID를 쓴다. 보낸 리뷰마다 별점·제목·본문의 지문을 저장해 두고,
   같은 ID의 내용이 바뀌면 머리줄 끝에 `(수정)`을 붙여 한 번 더 보낸다. 내용이 같으면(답글이 달리거나
   도움돼요 수가 바뀌는 등) 다시 보내지 않는다.
-- **번역**: 제목·본문 아래에 한국어 번역을 붙인다. 글자 대부분이 한글이거나 번역기가 한국어로 판정하면 생략.
-  Google 번역의 키 없는 웹 엔드포인트(`translate.googleapis.com/translate_a/single?client=gtx`, 무료·비공식)를 쓴다.
-  요청마다 5초 제한, 재시도 없음. 실패하면 그 리뷰는 원문만 보내고, 한 실행에서 2번 실패하면 남은 리뷰는 번역을 시도하지 않는다.
-  번역은 지문에 들어가지 않아 이미 보낸 리뷰를 번역 붙여 다시 보내지 않는다.
-  MyMemory 무료 API는 요청당 500자 제한·익명 하루 5000자 한도가 있고 짧은 글의 언어 감지가 틀려(`ok` → 덴마크어) 쓰지 않았다.
+- **번역**: 제목·본문 아래에 한국어 번역을 붙인다. Google Cloud Translation API(v2 Basic)를 Google Play와 같은
+  서비스 계정(`GOOGLE_PLAY_SA_KEY`)으로 호출한다. 그 계정의 GCP 프로젝트에서 **Cloud Translation API를 사용 설정하고
+  결제 계정을 연결**해 둬야 한다(안 돼 있으면 403으로 번역 없이 원문만 간다).
+  - 요금: 월 50만 자까지 무료(Basic·Advanced 합산 $10 크레딧), 넘으면 100만 자당 $20. 보낸 글자 수(공백 포함)로 과금된다.
+  - 과금 줄이기: 글자 대부분이 한글이거나 글자가 없는 리뷰는 보내지 않는다(로컬 판정). 빈 제목·본문은 빼고,
+    제목과 본문은 요청 하나(`q` 배열, `format=text`)로 보낸다. API가 원문을 한국어로 판정하면 번역을 붙이지 않는다.
+  - 실행당 상한: 한 실행에서 보내는 글자는 기본 20,000자까지. 넘게 될 리뷰부터 그 실행의 나머지는 원문만 보낸다.
+    저장소 변수(Settings → Variables) `TRANSLATE_CHAR_LIMIT`로 바꾼다(`0`이면 번역 안 함).
+  - 실패: 요청마다 10초 제한, 재시도 없음. 실패한 리뷰는 원문만 보낸다. 인증 실패·401·403이면 그 실행의 남은 리뷰는
+    바로 번역을 건너뛰고, 그 밖의 실패(429 등)는 2번째에서 건너뛴다. 번역 실패로 텔레그램 알림을 보내거나 실행을
+    실패 처리하지 않는다(번역이 빠진 메시지가 곧 신호다). 로그에는 사유(`HTTP 403 PERMISSION_DENIED ...`)와
+    `번역 N건, M자 보냄` 같은 숫자만 남긴다.
+  - 번역은 지문에 들어가지 않아 이미 보낸 리뷰를 번역 붙여 다시 보내지 않는다. 번역문은 저장하지 않으므로 수정된 리뷰와
+    `resend`는 다시 번역한다(그만큼 과금되지만 실행당 상한 안이다).
+  - 예전에는 키 없는 웹 엔드포인트(`translate_a/single?client=gtx`)를 썼으나 GitHub Actions IP에서 HTTP 429로 막혀 바꿨다.
 - **실패**: 한 스토어가 실패해도 다른 스토어는 보낸다. 일시적 오류로 울리지 않게 2회 연속 실패부터
   `[MS Store] 리뷰 조회 실패: 사유 (2026-12-01 09:10 UTC부터)`를 보내고, 이어지는 동안은 하루(UTC) 1회만 보낸다.
   10분마다 도는 워크플로라 스토어 실패로는 실행을 실패 처리하지 않는다(매번 GitHub 실패 메일이 가므로).
@@ -126,7 +136,7 @@ Google Play 리뷰는 Play Console 메일로 이미 오므로 넣지 않았다.
   API가 지금 돌려주는 리뷰를 전부(번역 포함) 다시 보낸다. 상태는 읽기만 하고 쓰지 않으므로 다음 예약 실행은
   평소대로 새 리뷰만 보낸다. 이 실행에서는 스토어 실패를 세거나 알리지 않는다(로그에만 남는다).
 
-로컬: `.venv/bin/python -m kaching.reviews --dry-run [--state FILE]` (ASC·MS 환경변수는 아래와 같다. `ASC_VENDOR_NUMBER`는 필요 없다).
+로컬: `.venv/bin/python -m kaching.reviews --dry-run [--state FILE]` (ASC·MS·`GOOGLE_PLAY_SA_KEY` 환경변수는 아래와 같다. `ASC_VENDOR_NUMBER`·`PLAY_REPORTS_BUCKET`은 필요 없다). dry-run도 번역은 실제로 호출한다.
 
 ## Secrets
 
@@ -142,7 +152,7 @@ Google Play 리뷰는 Play Console 메일로 이미 오므로 넣지 않았다.
 | `MS_TENANT_ID` | Entra 테넌트 ID |
 | `MS_CLIENT_ID` | Partner Center에 연결된 앱 등록의 클라이언트 ID |
 | `MS_CLIENT_SECRET` | 그 앱 등록의 클라이언트 시크릿 값 |
-| `GOOGLE_PLAY_SA_KEY` | 서비스 계정 JSON 키 파일 내용 전체. Play Console에서 그 계정에 재무 데이터 보기 권한 필요 |
+| `GOOGLE_PLAY_SA_KEY` | 서비스 계정 JSON 키 파일 내용 전체. Play Console에서 그 계정에 재무 데이터 보기 권한 필요. 리뷰 번역에도 쓴다(그 프로젝트에 Cloud Translation API 사용 설정·결제 연결 필요) |
 | `PLAY_REPORTS_BUCKET` | 보고서 버킷 이름 (`pubsite_prod_...`, Play Console 다운로드 보고서 화면의 Cloud Storage URI) |
 
 ## 로컬 실행

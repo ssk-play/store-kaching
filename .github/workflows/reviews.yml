@@ -60,6 +60,10 @@ jobs:
           MS_TENANT_ID: ${{ secrets.MS_TENANT_ID }}
           MS_CLIENT_ID: ${{ secrets.MS_CLIENT_ID }}
           MS_CLIENT_SECRET: ${{ secrets.MS_CLIENT_SECRET }}
+          # Korean translation (Cloud Translation API, as the Play service account).
+          GOOGLE_PLAY_SA_KEY: ${{ secrets.GOOGLE_PLAY_SA_KEY }}
+          # Characters sent per run; empty = 20000, 0 = no translation.
+          TRANSLATE_CHAR_LIMIT: ${{ vars.TRANSLATE_CHAR_LIMIT }}
           RESEND: ${{ inputs.resend }}   # empty on scheduled runs
         run: |
           if [ "$RESEND" = true ]; then

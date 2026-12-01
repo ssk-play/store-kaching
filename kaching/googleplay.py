@@ -77,22 +77,23 @@ def read_key(raw: str) -> tuple[str, rsa.RSAPrivateKey]:
     return email, key
 
 
-def make_assertion(email: str, key: rsa.RSAPrivateKey, now: float | None = None) -> str:
-    """RS256 JWT exchanged for an OAuth access token (valid 10 minutes)."""
+def make_assertion(email: str, key: rsa.RSAPrivateKey, now: float | None = None, scope: str = SCOPE) -> str:
+    """RS256 JWT exchanged for an OAuth access token for `scope` (valid 10 minutes)."""
     now = int(time.time() if now is None else now)
     header = {"alg": "RS256", "typ": "JWT"}
-    claims = {"iss": email, "scope": SCOPE, "aud": TOKEN_URL, "iat": now, "exp": now + 600}
+    claims = {"iss": email, "scope": scope, "aud": TOKEN_URL, "iat": now, "exp": now + 600}
     signing_input = (_b64(json.dumps(header, separators=(",", ":")).encode()) + "." +
                      _b64(json.dumps(claims, separators=(",", ":")).encode()))
     sig = key.sign(signing_input.encode(), padding.PKCS1v15(), hashes.SHA256())
     return signing_input + "." + _b64(sig)
 
 
-def _token(raw_key: str) -> str:
+def _token(raw_key: str, scope: str = SCOPE) -> str:
+    """An access token for the service account; also used by the review translator."""
     email, key = read_key(raw_key)
     body = urllib.parse.urlencode({
         "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-        "assertion": make_assertion(email, key),
+        "assertion": make_assertion(email, key, scope=scope),
     }).encode()
     try:
         resp = json.loads(call(TOKEN_URL, data=body, timeout=30))
