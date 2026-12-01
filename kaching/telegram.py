@@ -1,0 +1,27 @@
+import json
+import urllib.parse
+
+from .http import HttpError, call
+
+LIMIT = 4096
+
+
+def send(bot_token: str, chat_id: str, text: str) -> None:
+    if len(text) > LIMIT:
+        text = text[:LIMIT - 2] + "\n…"
+    body = urllib.parse.urlencode({
+        "chat_id": chat_id, "text": text, "disable_web_page_preview": "true",
+    }).encode()
+    try:
+        resp = json.loads(call(f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                               data=body, timeout=30, tries=3))
+    except HttpError as e:
+        # Telegram's description never contains the token; the URL does, and
+        # HttpError doesn't carry it.
+        try:
+            reason = json.loads(e.text()).get("description", "")
+        except ValueError:
+            reason = ""
+        raise RuntimeError(f"Telegram sendMessage HTTP {e.code} {reason}".strip()) from None
+    if not resp.get("ok"):
+        raise RuntimeError("Telegram sendMessage returned ok=false")
