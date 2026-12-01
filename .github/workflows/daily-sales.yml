@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "0 0 * * *"   # 00:00 UTC
   workflow_dispatch:
+    inputs:
+      resend:
+        description: "Send each store's latest day again, even if already sent"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -54,7 +59,9 @@ jobs:
           MS_CLIENT_SECRET: ${{ secrets.MS_CLIENT_SECRET }}
           GOOGLE_PLAY_SA_KEY: ${{ secrets.GOOGLE_PLAY_SA_KEY }}
           PLAY_REPORTS_BUCKET: ${{ secrets.PLAY_REPORTS_BUCKET }}
-        run: python -m kaching --state .state/state.json
+          # Empty on scheduled runs.
+          RESEND: ${{ inputs.resend && '--resend' || '' }}
+        run: python -m kaching --state .state/state.json $RESEND
 
       # Saved even when a store failed (exit 1): the message went out and the
       # failure counter must carry over.

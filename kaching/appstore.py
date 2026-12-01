@@ -140,7 +140,6 @@ def fetch(env: Mapping[str, str], today: dt.date) -> Fetched:
 STORE = Store(
     key="appstore",
     title="App Store",
-    basis="수익금(수수료 뗀 금액), USD 환산",
     env=("ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_VENDOR_NUMBER", "ASC_PRIVATE_KEY"),
     fetch=fetch,
 )

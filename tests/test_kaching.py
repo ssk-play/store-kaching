@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
 
 import kaching.__main__ as cli
-from kaching import appstore, googleplay, msstore
+from kaching import appstore, googleplay, msstore, telegram
 from kaching.fx import Rates
 from kaching.http import HttpError
 from kaching.model import Fetched, Sale, Store, StoreError
@@ -78,20 +78,25 @@ class AppStoreParseTest(unittest.TestCase):
 
 
 class MsStoreParseTest(unittest.TestCase):
-    def test_rows_after_through_are_dropped(self):
+    def test_net_of_tax_and_fee_and_rows_after_through_dropped(self):
         rows = [
             {"date": "2026-11-29T00:00:00", "inAppProductName": "Pro", "acquisitionQuantity": 2,
-             "purchasePriceUSDAmount": 5.5},
+             "purchasePriceUSDAmount": 5.5, "purchaseTaxUSDAmount": 0.5},
+            {"date": "2026-11-28T00:00:00", "inAppProductName": "Pro", "acquisitionQuantity": 1,
+             "purchasePriceUSDAmount": 2.0},
             {"date": "2026-11-30T00:00:00", "inAppProductName": "Pro", "acquisitionQuantity": 1,
-             "purchasePriceUSDAmount": 2.75},
+             "purchasePriceUSDAmount": 2.75, "purchaseTaxUSDAmount": 0.25},
         ]
-        self.assertEqual(msstore.parse(rows, "AudioCast", D(2026, 11, 29)),
-                         [Sale(D(2026, 11, 29), "AudioCast", "Pro", 2, 5.5, "USD")])
+        sales = msstore.parse(rows, "AudioCast", D(2026, 11, 29))
+        self.assertEqual([(s.date, s.qty) for s in sales], [(D(2026, 11, 29), 2), (D(2026, 11, 28), 1)])
+        self.assertAlmostEqual(sales[0].amount, 5.0 * 0.85)
+        self.assertAlmostEqual(sales[1].amount, 2.0 * 0.85)
 
 
 PLAY_COLS = ["Order Number", "Order Charged Date", "Order Charged Timestamp", "Financial Status",
              "Product Title", "Package ID", "Product Type", "SKU ID", "Currency of Sale",
-             "Item Price", "Taxes Collected", "Charged Amount", "Base Plan or Purchase Option ID"]
+             "Item Price", "Taxes Collected", "Charged Amount", "Base Plan or Purchase Option ID",
+             "First USD 1M Eligible"]
 
 
 def play_csv(*rows):
@@ -99,7 +104,7 @@ def play_csv(*rows):
     w = csv.writer(out)
     w.writerow(PLAY_COLS)
     for r in rows:
-        w.writerow(r)
+        w.writerow(r + ["Yes"] * (len(PLAY_COLS) - len(r)))   # on the 15% tier unless given
     return out.getvalue()
 
 
@@ -149,6 +154,11 @@ class GooglePlayTest(unittest.TestCase):
         for title, want in cases.items():
             self.assertEqual(googleplay.split_title(title, "pkg"), want, title)
 
+    def test_fee_rate(self):
+        self.assertEqual(googleplay.fee_rate("Subscription", ""), 0.15)
+        self.assertEqual(googleplay.fee_rate("One-time product", "Yes"), 0.15)
+        self.assertEqual(googleplay.fee_rate("One-time product", ""), 0.30)
+
     def test_parse_charges_refunds_and_window(self):
         text = play_csv(
             ["GPA.1", "2026-11-29", "1", "Charged", "Premium (AirPlay Touch)", "com.apt",
@@ -163,13 +173,21 @@ class GooglePlayTest(unittest.TestCase):
              "1.00", "0", "1.00", ""],
             ["GPA.5", "2026-11-28", "5", "Charged", "Free (A)", "a", "One-time product", "f", "USD",
              "0", "0", "0.00", ""],
+            ["GPA.6", "2026-11-28", "6", "Charged", "Old tier (A)", "a", "One-time product", "o", "USD",
+             "10.00", "0", "10.00", "", ""],
         )
-        self.assertEqual(googleplay.parse(text, since=D(2026, 11, 17)), [
-            Sale(D(2026, 11, 29), "AirPlay Touch", "Premium", 1, 26000.0, "COP"),
-            Sale(D(2026, 11, 29), "AirPlay Touch", "Premium", -1, -26000.0, "COP"),
-            Sale(D(2026, 11, 29), "AudioCast", "Premium · yearly", 1, 21.59, "USD"),
-            Sale(D(2026, 11, 28), "Caster", "Pro · Monthly", 0, -0.5, "EUR"),
-        ])
+        got = googleplay.parse(text, since=D(2026, 11, 17))
+        want = [  # (charged - tax) less the fee; refunds carry negative tax
+            Sale(D(2026, 11, 29), "AirPlay Touch", "Premium", 1, 26000.0 * 0.85, "COP"),
+            Sale(D(2026, 11, 29), "AirPlay Touch", "Premium", -1, -26000.0 * 0.85, "COP"),
+            Sale(D(2026, 11, 29), "AudioCast", "Premium · yearly", 1, 19.99 * 0.85, "USD"),
+            Sale(D(2026, 11, 28), "Caster", "Pro · Monthly", 0, -0.4 * 0.85, "EUR"),
+            Sale(D(2026, 11, 28), "A", "Old tier", 1, 10.0 * 0.70, "USD"),
+        ]
+        self.assertEqual([(s.date, s.app, s.product, s.qty, s.currency) for s in got],
+                         [(s.date, s.app, s.product, s.qty, s.currency) for s in want])
+        for g, w in zip(got, want):
+            self.assertAlmostEqual(g.amount, w.amount, places=6)
 
     def test_changed_columns_fail_loudly(self):
         with self.assertRaises(StoreError) as cm:
@@ -230,28 +248,62 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(new_dates(f, {D(2026, 11, 25)}), (D(2026, 11, 27), D(2026, 11, 29)))
         self.assertEqual(new_dates(f, {D(2026, 11, d) for d in (25, 27, 29)}), ())
         no_sales_latest = Fetched(f.sales, D(2026, 11, 30))
-        self.assertEqual(new_dates(no_sales_latest, None), ())
+        self.assertEqual(new_dates(no_sales_latest, None), (D(2026, 11, 29),))   # latest day with sales
+        self.assertEqual(new_dates(Fetched([], D(2026, 11, 30)), None), ())
 
     def test_money(self):
         rates = Rates({"EUR": 0.5, "KRW": 1000.0}, D(2026, 12, 1))
         s = lambda amount, cur: Sale(D(2026, 1, 1), "A", "P", 1, amount, cur)
         self.assertEqual(money([s(2.5, "USD")], rates), "$2.50")
-        self.assertEqual(money([s(1, "USD"), s(1, "EUR"), s(2000, "KRW")], rates), "≈$5.00")
+        self.assertEqual(money([s(1, "USD"), s(1, "EUR"), s(2000, "KRW")], rates), "$5.00")
         self.assertEqual(money([s(1, "USD"), s(3, "VND")], rates), "$1.00 + VND 3.00")
         self.assertEqual(money([s(1, "EUR")], None), "EUR 1.00")
 
     def test_message(self):
-        store = Store("x", "X Store", "결제액", (), None)
-        sales = [Sale(D(2026, 11, 29), "App", "Pro", 2, 4.0, "USD"),
-                 Sale(D(2026, 11, 29), "App", "Life", 1, 9.0, "USD"),
-                 Sale(D(2026, 11, 20), "App", "Pro", 5, 10.0, "USD")]
-        ok = Outcome(store, Fetched(sales, D(2026, 11, 29)), new_dates=(D(2026, 11, 29),))
-        bad = Outcome(Store("y", "Y Store", "", (), None), error="인증 401", failing_since=D(2026, 11, 29))
-        text = message([ok, bad], None, D(2026, 12, 1))
-        self.assertIn("· App / Life 1건 $9.00", text)
-        self.assertIn("합계 3건 $13.00", text)
-        self.assertIn("최근 7일(11-23~11-29) 3건 $13.00", text)
-        self.assertIn("[Y Store] 조회 실패(인증 401) · 3일째", text)
+        a = [Sale(D(2026, 11, 28), "App", "Pro", 2, 4.0, "USD"),
+             Sale(D(2026, 11, 29), "App", "Pro", 2, 4.0, "USD"),
+             Sale(D(2026, 11, 29), "App", "Life", 1, 9.0, "USD"),
+             Sale(D(2026, 11, 20), "App", "Pro", 5, 10.0, "USD")]
+        b = [Sale(D(2026, 11, 27), "One", "Pro", 1, 2.1, "USD"),
+             Sale(D(2026, 11, 27), "Two", "기본", 1, 0.5, "USD")]
+        outcomes = [
+            Outcome(Store("a", "App Store", (), None), Fetched(a, D(2026, 11, 29)),
+                    new_dates=(D(2026, 11, 28), D(2026, 11, 29))),
+            Outcome(Store("b", "MS Store", (), None), Fetched(b, D(2026, 11, 27)), new_dates=(D(2026, 11, 27),)),
+            Outcome(Store("c", "Google Play", (), None), error="인증 401", failing_since=D(2026, 11, 29)),
+            Outcome(Store("d", "Quiet", (), None), Fetched([], D(2026, 11, 29))),
+        ]
+        self.assertEqual(message(outcomes, None, D(2026, 12, 1)), "\n".join([
+            "App Store  11/28   $4.00",
+            "App Store  11/29  $13.00",
+            "MS Store   11/27   $2.60",
+            "합계              $19.60",
+            "7일               $19.60",
+            "Google Play 조회 실패 (3일째)",
+            "",
+            "[App Store]",
+            "Life  1건  $9.00",   # one app: product names only, biggest first
+            "Pro   4건  $8.00",
+            "",
+            "[MS Store]",
+            "One Pro   1건  $2.10",
+            "Two 기본  1건  $0.50",   # wide characters count double
+        ]))
+
+    def test_message_failure_only(self):
+        bad = Outcome(Store("c", "Google Play", (), None), error="인증 401", failing_since=D(2026, 12, 1))
+        self.assertEqual(message([bad], None, D(2026, 12, 1)), "Google Play 조회 실패")
+
+    def test_telegram_sends_escaped_fixed_width(self):
+        sent = {}
+
+        def fake_call(url, data=None, **kw):
+            sent.update(urllib.parse.parse_qsl(data.decode()))
+            return b'{"ok": true}'
+        with mock.patch.object(telegram, "call", fake_call):
+            telegram.send("bot", "chat", "A&B <Pro>  1건")
+        self.assertEqual(sent["parse_mode"], "HTML")
+        self.assertEqual(sent["text"], "<pre>A&amp;B &lt;Pro&gt;  1건</pre>")
 
 
 def fake_store(key, result):
@@ -259,7 +311,7 @@ def fake_store(key, result):
         if isinstance(result, Exception):
             raise result
         return result
-    return Store(key, key.upper(), "basis", (), fetch)
+    return Store(key, key.upper(), (), fetch)
 
 
 class MainTest(unittest.TestCase):
@@ -285,8 +337,8 @@ class MainTest(unittest.TestCase):
         day = lambda d: Sale(D(2026, 11, d), "A", "P", 1, 1.0, "USD")
         self.assertEqual(self.run_cli([fake_store("a", Fetched([day(27), day(29)], D(2026, 11, 29)))]), 0)
         self.assertEqual(len(self.sent), 1)
-        self.assertIn("11-29", self.sent[0])
-        self.assertNotIn("\n11-27\n", self.sent[0])   # first run: latest day only
+        self.assertRegex(self.sent[0], r"(?m)^A +11/29 ")
+        self.assertNotIn("11/27", self.sent[0])   # first run: latest day only
         state = json.loads(self.state.read_text())
         self.assertEqual(state["stores"]["a"]["sent"], ["2026-11-27", "2026-11-29"])
         self.assertNotIn("1.0", self.state.read_text())   # no amounts in state
@@ -296,23 +348,38 @@ class MainTest(unittest.TestCase):
 
         self.run_cli([fake_store("a", Fetched([day(27), day(29), day(30)], D(2026, 11, 30)))], "2026-12-02")
         self.assertEqual(len(self.sent), 2)
-        self.assertIn("\n11-30\n", self.sent[1])
-        self.assertNotIn("\n11-29\n", self.sent[1])
+        self.assertRegex(self.sent[1], r"(?m)^A +11/30 ")
+        self.assertNotIn("11/29", self.sent[1])
+
+    def test_resend_sends_latest_day_again_and_keeps_state(self):
+        day = lambda d: Sale(D(2026, 11, d), "A", "P", 1, 1.0, "USD")
+        store = fake_store("a", Fetched([day(27), day(29)], D(2026, 11, 30)))
+        self.run_cli([store])
+        before = self.state.read_text()
+        self.run_cli([store], "2026-12-02")
+        self.assertEqual(len(self.sent), 1)                # nothing new
+        self.run_cli([store], "2026-12-02", "--resend")
+        self.assertEqual(len(self.sent), 2)
+        self.assertRegex(self.sent[1], r"(?m)^A +11/29 ")
+        self.assertNotIn("11/27", self.sent[1])
+        self.assertEqual(self.state.read_text(), before)   # same days, still sent
+        self.run_cli([store], "2026-12-03")
+        self.assertEqual(len(self.sent), 2)
 
     def test_failure_is_reported_counted_and_fails_run(self):
         good = fake_store("a", Fetched([Sale(D(2026, 11, 29), "A", "P", 1, 1.0, "USD")], D(2026, 11, 29)))
         bad = fake_store("b", StoreError("인증 401"))
         self.assertEqual(self.run_cli([good, bad]), 1)
-        self.assertIn("[B] 조회 실패(인증 401)", self.sent[0])
-        self.assertIn("[A] basis", self.sent[0])
+        self.assertIn("B 조회 실패", self.sent[0])
+        self.assertRegex(self.sent[0], r"(?m)^A +11/29 ")
         self.assertEqual(self.run_cli([good, bad], "2026-12-02"), 1)
-        self.assertIn("조회 실패(인증 401) · 2일째", self.sent[1])
+        self.assertIn("B 조회 실패 (2일째)", self.sent[1])
         entry = json.loads(self.state.read_text())["stores"]["b"]
         self.assertEqual((entry["failures"], entry["failing_since"]), (2, "2026-12-01"))
 
     def test_unexpected_error_is_contained(self):
         self.assertEqual(self.run_cli([fake_store("a", KeyError("x"))]), 1)
-        self.assertIn("예상 못 한 오류 KeyError", self.sent[0])
+        self.assertIn("A 조회 실패", self.sent[0])
 
     def test_send_failure_keeps_state(self):
         def boom(*a):

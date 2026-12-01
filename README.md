@@ -6,41 +6,42 @@ GitHub Actions가 매일 00:00 UTC에 각 스토어를 조회해, **새로 집�
 텔레그램 한 메시지로 보낸다. 이미 보낸 날짜는 다시 보내지 않는다.
 
 ```
-💰 스토어 매출 (2026-12-01 UTC)
+App Store    11/29  $25.45
+MS Store     11/29   $2.12
+Google Play  11/29   $4.20
+합계                $31.77
+7일                $142.30
 
-[App Store] 수익금(수수료 뗀 금액), USD 환산
-11-29
-· MyApp / Lifetime 3건 ≈$20.37
-· MyApp / Pro Monthly 2건 ≈$5.08
-합계 5건 ≈$25.45
-최근 7일(11-23~11-29) 21건(환불 1) ≈$98.10
+[App Store]
+Lifetime EarlyBird  3건  $20.37
+Pro Monthly         2건   $5.08
 
-[Microsoft Store] 고객 결제액(USD), 스토어 수수료 15% 떼기 전
-새 집계 없음(11-29까지 반영)
-최근 7일(11-23~11-29) 1건 $2.99
+[MS Store]
+Pro (Monthly)  1건  $2.12
 
-[Google Play] 결제액(수수료·세금 차감 전), USD 환산
-11-29
-· MyApp / Premium 2건 ≈$17.30
-· MyApp / Pro · monthly 3건(환불 1) ≈$5.90
-합계 5건(환불 1) ≈$23.20
-최근 7일(11-23~11-29) 14건 ≈$61.20
-
-환율 open.er-api.com 12-01 기준
+[Google Play]
+Premium · monthly  2건  $4.20
 ```
 (숫자는 예시)
+
+금액은 전부 **실수령액**(세금·스토어 수수료를 뺀 금액), USD. 위쪽은 스토어별 새 날짜 한 줄씩과 합계,
+"7일"은 스토어마다 반영된 마지막 날까지 7일의 합. 아래쪽은 스토어별로 새 날짜들의 상품별 건수·금액(큰 순).
+상품명은 스토어에 앱이 하나뿐이면 상품명만, 여럿이면 앱 이름을 앞에 붙인다. 열을 맞추려고 고정폭(`<pre>`)으로 보낸다.
 
 ## 스토어
 
 | 스토어 | 데이터 | 금액 | 지연 |
 | --- | --- | --- | --- |
-| App Store | App Store Connect `salesReports` (DAILY / SALES / SUMMARY 1_1) | 개발자 수익금(`Developer Proceeds` × `Units`). 통화가 섞여서 USD로 환산 | 약 1일. 아직 없는 날은 404 |
-| Microsoft Store | Store analytics `inappacquisitions` (계정의 모든 앱) | 고객 결제액 `purchasePriceUSDAmount` (USD, 수수료 15% 전) | 약 2일. 2일 이상 지난 날만 센다 |
-| Google Play | Cloud Storage의 예상 판매 실적 보고서 `sales/salesreport_YYYYMM.zip` (이번 달 + 전월) | 구매자 결제액 `Charged Amount` (구글 수수료·세금 차감 전). 통화가 섞여서 USD로 환산 | 수 일. 파일이 기록된 날보다 2일 이상 앞선 날만 센다 |
+| App Store | App Store Connect `salesReports` (DAILY / SALES / SUMMARY 1_1) | `Developer Proceeds` × `Units` (이미 세금·수수료 뺀 금액). 통화가 섞여서 USD로 환산 | 약 1일. 아직 없는 날은 404 |
+| Microsoft Store | Store analytics `inappacquisitions` (계정의 모든 앱) | (`purchasePriceUSDAmount` − `purchaseTaxUSDAmount`) × (1 − 15%). 15%는 비게임 Windows 앱 수수료 (App Developer Agreement; 게임 12%, Xbox 30%) | 약 2일. 2일 이상 지난 날만 센다 |
+| Google Play | Cloud Storage의 예상 판매 실적 보고서 `sales/salesreport_YYYYMM.zip` (이번 달 + 전월) | (`Charged Amount` − `Taxes Collected`) × (1 − 수수료). 수수료는 구독 15%, 일회성은 `First USD 1M Eligible`=Yes면 15%, 아니면 30% (수익 보고서 `earnings/`의 Google fee 행으로 확인). 통화가 섞여서 USD로 환산 | 수 일. 파일이 기록된 날보다 2일 이상 앞선 날만 센다 |
 
 - App Store·Google Play 환산 환율은 [ExchangeRate-API](https://www.exchangerate-api.com)의 무료 엔드포인트
-  (`open.er-api.com`, 하루 1회 갱신)를 쓰고 메시지에 출처를 적는다. 환율을 못 받으면 통화별 금액을 그대로 보여 준다.
-- 환불은 건수·금액 모두 음수로 합산되고, 건수 옆에 `(환불 n)`으로 표시된다.
+  (`open.er-api.com`, 하루 1회 갱신)를 쓴다. 환율을 못 받은 통화는 `+ EUR 1.00`처럼 따로 붙는다.
+- 환불은 건수·금액 모두 음수로 합산된다 (건수는 순건수).
+- Google Play 수수료율은 추정이 아니라 수익 보고서(2026-08~10)의 `Google fee` ÷ `Charge` 비율로 확인한 값이다
+  (`Charge` = 판매 보고서의 `Item Price` = 결제액 − 세금). 구글 정책이 바뀌면(`Fee Description`의 새 값 등)
+  `kaching/googleplay.py`의 `fee_rate`를 같은 방식으로 다시 확인할 것. 브라질·대만 등의 월별 원천징수 행은 반영하지 않는다.
 - Google Play: 월별 파일은 하루 한 번쯤 통째로 다시 쓰이고 최근 주문이 며칠 늦게 붙기도 해서, 파일이 마지막으로 기록된 날의
   2일 전까지만 반영된 것으로 본다. 월말 며칠은 다음 달에 전월 파일로 들어오므로 전월 파일도 함께 읽는다.
   환불 행은 원래 주문의 결제일로 들어오므로 이미 보낸 날짜라면 "최근 7일" 줄에만 반영된다. 부분 환불은 금액만 뺀다.
@@ -49,8 +50,8 @@ GitHub Actions가 매일 00:00 UTC에 각 스토어를 조회해, **새로 집�
 
 ## 실패 처리
 
-- 한 스토어가 실패해도 나머지는 보낸다. 실패한 스토어는 `[스토어] 조회 실패(사유)` 한 줄로 나오고,
-  이틀 이상 이어지면 `· n일째`가 붙는다 (인증 만료처럼 계속되는 실패를 알아채도록).
+- 한 스토어가 실패해도 나머지는 보낸다. 실패한 스토어는 `스토어 조회 실패` 한 줄로 나오고,
+  이틀 이상 이어지면 `(n일째)`가 붙는다 (인증 만료처럼 계속되는 실패를 알아채도록). 사유는 Actions 로그에 남는다.
 - 실패가 하나라도 있으면 메시지를 보낸 뒤 워크플로 실행이 실패(exit 1)로 끝나, GitHub 실패 알림도 간다.
 - 텔레그램 발송이 실패하면 상태를 저장하지 않아 다음 실행에서 같은 날짜를 다시 보낸다.
 - 새 날짜도 실패도 없으면 아무것도 보내지 않는다.
@@ -63,7 +64,13 @@ GitHub Actions가 매일 00:00 UTC에 각 스토어를 조회해, **새로 집�
 - 아티팩트: 공개 저장소의 아티팩트는 누구나 내려받을 수 있다.
 - 캐시: 내려받기 링크가 없고 워크플로 안에서만 읽힌다. 다만 포크 PR의 워크플로도 기본 브랜치 캐시를 읽을 수 있어서
   날짜만 둔다. 매일 실행되므로 7일 미사용 만료에 걸리지 않는다.
-  캐시를 잃으면(첫 실행 포함) 스토어별 최신 하루만 보내고 나머지는 보낸 것으로 친다 — 한 달치를 다시 쏟아내지 않는다.
+  캐시를 잃으면(첫 실행 포함) 스토어별 판매가 있는 최신 하루만 보내고 나머지는 보낸 것으로 친다 — 한 달치를 다시 쏟아내지 않는다.
+
+## 다시 보내기
+
+Actions에서 `daily sales` 워크플로를 수동 실행(Run workflow)할 때 `resend`를 켜면, 이미 보낸 날짜라도
+스토어별 판매가 있는 최신 하루를 다시 보낸다. 상태에는 같은 날짜가 그대로 "보냄"으로 남으므로 다음 예약 실행에 영향이 없다.
+로컬에서는 `--resend`.
 
 공개 저장소의 Actions 로그는 누구나 볼 수 있으므로, 실제 실행에서는 메시지 본문(금액)을 로그에 찍지 않고
 날짜와 실패 사유만 찍는다. `--dry-run`일 때만 본문을 출력한다.

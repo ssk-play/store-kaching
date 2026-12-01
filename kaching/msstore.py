@@ -1,9 +1,10 @@
 """Microsoft Store add-on (in-app) acquisitions, from the Store analytics API.
 
-Covers every app in the Partner Center account. Amounts are what customers
-paid, in USD, before the Store's 15% fee; the API has no net amount. Data
-lags about two days, so only days at least SETTLE_DAYS old count: a newer
-day may not be complete yet, and a day is reported only once.
+Covers every app in the Partner Center account. The API gives what customers
+paid and the tax in it, in USD, but no net amount, so the Store fee is taken
+off here (FEE). Data lags about two days, so only days at least SETTLE_DAYS
+old count: a newer day may not be complete yet, and a day is reported only
+once.
 """
 import datetime as dt
 import json
@@ -18,6 +19,10 @@ API = "https://manage.devcenter.microsoft.com/v1.0/my"
 RESOURCE = "https://manage.devcenter.microsoft.com"
 WINDOW_DAYS = 14
 SETTLE_DAYS = 2
+# Microsoft Store App Developer Agreement: the Store fee on non-game apps and
+# their add-ons sold through the Windows Store is 15% (games 12%, Xbox 30%).
+# Every app in this account is a non-game Windows app.
+FEE = 0.15
 
 
 def _token(env: Mapping[str, str]) -> str:
@@ -93,9 +98,10 @@ def parse(rows, app_name: str, through: dt.date) -> list[Sale]:
         if date > through:
             continue
         qty = int(r.get("acquisitionQuantity") or 0)
-        amount = float(r.get("purchasePriceUSDAmount") or 0)
-        if qty == 0 and amount == 0:
+        paid = float(r.get("purchasePriceUSDAmount") or 0)
+        if qty == 0 and paid == 0:
             continue
+        amount = (paid - float(r.get("purchaseTaxUSDAmount") or 0)) * (1 - FEE)
         product = r.get("inAppProductName") or r.get("addonProductId") or "?"
         sales.append(Sale(date, app_name, product, qty, amount, "USD"))
     return sales
@@ -120,8 +126,7 @@ def fetch(env: Mapping[str, str], today: dt.date) -> Fetched:
 
 STORE = Store(
     key="msstore",
-    title="Microsoft Store",
-    basis="고객 결제액(USD), 스토어 수수료 15% 떼기 전",
+    title="MS Store",
     env=("MS_TENANT_ID", "MS_CLIENT_ID", "MS_CLIENT_SECRET"),
     fetch=fetch,
 )
