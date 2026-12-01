@@ -1,0 +1,72 @@
+name: daily sales
+
+on:
+  schedule:
+    - cron: "0 0 * * *"   # 00:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write   # keepalive step below
+
+concurrency:
+  group: daily-sales
+  cancel-in-progress: false
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # Days already reported (dates and failure counters only, no amounts).
+      # Cache keys are immutable, so each run saves a new one and the next run
+      # restores the newest by prefix.
+      - name: Restore state
+        uses: actions/cache/restore@v6
+        with:
+          path: .state/state.json
+          key: kaching-state-${{ github.run_id }}
+          restore-keys: kaching-state-
+
+      # Prints dates and failure reasons only; the message itself (amounts)
+      # never goes to this public log.
+      - name: Send digest
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_VENDOR_NUMBER: ${{ secrets.ASC_VENDOR_NUMBER }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          MS_TENANT_ID: ${{ secrets.MS_TENANT_ID }}
+          MS_CLIENT_ID: ${{ secrets.MS_CLIENT_ID }}
+          MS_CLIENT_SECRET: ${{ secrets.MS_CLIENT_SECRET }}
+        run: python -m kaching --state .state/state.json
+
+      # Saved even when a store failed (exit 1): the message went out and the
+      # failure counter must carry over.
+      - name: Save state
+        if: always() && hashFiles('.state/state.json') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: .state/state.json
+          key: kaching-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # GitHub disables scheduled workflows of a public repo after 60 days
+      # without repository activity. Re-enabling resets that clock.
+      - name: Keep schedule alive
+        if: always() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/daily-sales.yml/enable"
