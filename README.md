@@ -79,7 +79,19 @@ Actions에서 `daily sales` 워크플로를 수동 실행(Run workflow)할 때 `
 공개 저장소의 예약 워크플로는 60일 동안 저장소 활동이 없으면 GitHub이 꺼 버리므로, 매 예약 실행 끝에 워크플로를
 다시 활성화하는 API를 호출해 그 시계를 되돌린다.
 
-`cron probe` 워크플로는 예약 실행이 거의 발화하지 않는 문제를 보려고 schedule 세 개(`*/5`, `2-59/5`, 매시 `13`분)의 실제 발화를 비교하는 임시 실험이다(`gh run list -w "cron probe"`로 run 이름별 집계). 실험이 끝나면 제거한다.
+## 실행 방식
+
+GitHub의 `schedule` 이벤트가 이 저장소에서는 거의 발화하지 않아, 외부 cron(cron-job.org)이 `reviews`(10분마다)와
+`daily sales`(매일 09:00 KST)를 `workflow_dispatch` API로 깨운다.
+
+```
+POST https://api.github.com/repos/ssk-play/store-kaching/actions/workflows/<file>/dispatches
+{"ref":"main"}
+```
+
+`<file>`은 `reviews.yml` 또는 `daily-sales.yml`. 인증은 이 저장소 한정 fine-grained 토큰(Actions 읽기·쓰기)이며,
+만료일 2027-12-05 전에 새 토큰으로 갱신해 cron-job.org 설정에 넣어야 한다. 워크플로의 `schedule:`은 예비로 남겨 두었다.
+같은 시각에 둘 다 실행돼도 상태 파일과 concurrency 그룹 덕분에 같은 내용을 두 번 보내지 않는다.
 
 ## 리뷰 알림
 

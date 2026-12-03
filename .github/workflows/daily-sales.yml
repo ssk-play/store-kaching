@@ -1,6 +1,7 @@
 name: daily sales
 
 on:
+  # Woken by cron-job.org via workflow_dispatch; schedule is a backup (state file + concurrency prevent double sends).
   schedule:
     - cron: "0 0 * * *"   # 00:00 UTC
   workflow_dispatch:
