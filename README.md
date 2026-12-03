@@ -79,6 +79,8 @@ Actions에서 `daily sales` 워크플로를 수동 실행(Run workflow)할 때 `
 공개 저장소의 예약 워크플로는 60일 동안 저장소 활동이 없으면 GitHub이 꺼 버리므로, 매 예약 실행 끝에 워크플로를
 다시 활성화하는 API를 호출해 그 시계를 되돌린다.
 
+`cron probe` 워크플로는 예약 실행이 거의 발화하지 않는 문제를 보려고 schedule 세 개(`*/5`, `2-59/5`, 매시 `13`분)의 실제 발화를 비교하는 임시 실험이다(`gh run list -w "cron probe"`로 run 이름별 집계). 실험이 끝나면 제거한다.
+
 ## 리뷰 알림
 
 `reviews` 워크플로가 10분마다 App Store와 Microsoft Store의 리뷰를 조회해, 아직 보내지 않은 리뷰를

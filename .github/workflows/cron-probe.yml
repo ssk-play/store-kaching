@@ -1,0 +1,22 @@
+# Temporary experiment: which of these schedules actually fire on this repo.
+# Remove once the experiment is over.
+name: cron probe
+run-name: cron probe ${{ github.event.schedule || 'manual' }}
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"     # short period, aligned to the hour
+    - cron: "2-59/5 * * * *"  # short period, off the hour
+    - cron: "13 * * * *"      # hourly, off the hour
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - env:
+          SCHEDULE: ${{ github.event.schedule }}
+        run: echo "schedule=${SCHEDULE}"
