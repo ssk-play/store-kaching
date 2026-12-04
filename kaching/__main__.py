@@ -10,6 +10,9 @@
 Store credentials come from environment variables (see README). A store that
 fails is reported in the message and makes the run exit 1 after the message
 went out, so a failure shows up both in Telegram and as a failed run.
+
+With no new day and no failure, one "nothing new" line goes out instead, at
+most once per UTC day and not on a day that already had a message.
 """
 import argparse
 import copy
@@ -21,7 +24,7 @@ from pathlib import Path
 
 from . import appstore, fx, googleplay, msstore, state as statefile, telegram
 from .model import StoreError
-from .report import Outcome, message, new_dates, sale_dates
+from .report import Outcome, message, new_dates, nothing_new, sale_dates
 
 # Message order. Adding a store = a module with a STORE, listed here.
 STORES = [appstore.STORE, msstore.STORE, googleplay.STORE]
@@ -51,8 +54,10 @@ def collect(env, state, today, resend=False):
     return outcomes
 
 
-def next_state(state, outcomes, today):
+def next_state(state, outcomes, today, sent=False):
     new = copy.deepcopy(state) if state else {"stores": {}}
+    if sent:
+        new["last_sent"] = today.isoformat()
     for o in outcomes:
         entry = new["stores"].setdefault(o.store.key, {"sent": [], "failures": 0, "failing_since": None})
         if o.error:
@@ -94,13 +99,16 @@ def main(argv=None) -> int:
 
     needs_rates = any(s.currency != "USD" for o in outcomes if o.fetched for s in o.fetched.sales)
     rates = fx.usd_rates() if needs_rates else None
-    text = message(outcomes, rates, today)
     failed = any(o.error for o in outcomes)
-    worth_sending = failed or any(o.new_dates for o in outcomes)
+    news = failed or any(o.new_dates for o in outcomes)
+    text = message(outcomes, rates, today) if news else nothing_new(outcomes)
+    # A second run on the same day (external cron plus the backup schedule)
+    # stays silent unless it has news of its own.
+    worth_sending = news or statefile.last_sent(state) != today
 
     if args.dry_run:
         print(text)
-        print("\n(dry-run: 텔레그램 " + ("보낼 내용" if worth_sending else "보낼 것 없음 — 새 날짜·실패 없음") + ")")
+        print("\n(dry-run: 텔레그램 " + ("보낼 내용" if worth_sending else "보낼 것 없음 — 새 날짜·실패 없고 오늘 이미 보냄") + ")")
         return 1 if failed else 0
 
     for o in outcomes:
@@ -116,11 +124,11 @@ def main(argv=None) -> int:
             # State is not written, so the same days go out on the next run.
             print(f"보내기 실패: {e}", file=sys.stderr)
             return 2
-        print("텔레그램 발송 완료")
+        print("텔레그램 발송 완료" if news else "새 날짜·실패 없음 — '새 집계 없음' 발송 완료")
     else:
-        print("새 날짜·실패 없음 — 텔레그램 보내지 않음")
+        print("새 날짜·실패 없음 — 오늘 이미 보냄, 텔레그램 보내지 않음")
 
-    statefile.save(args.state, next_state(state, outcomes, today), today)
+    statefile.save(args.state, next_state(state, outcomes, today, sent=worth_sending), today)
     return 1 if failed else 0
 
 

@@ -126,6 +126,14 @@ def products(o: Outcome, rates: Rates | None) -> list[str]:
     return [f"[{o.store.title}]"] + _table(rows)
 
 
+def nothing_new(outcomes: list[Outcome]) -> str:
+    """The one line sent when no store has a new day or a failure, so a quiet
+    day still shows the run happened and how far each store's data reaches."""
+    reach = [f"{o.store.title} {o.fetched.through.month}/{o.fetched.through.day}"
+             if o.fetched.through else f"{o.store.title} -" for o in outcomes]
+    return f"새 집계 없음 ({' · '.join(reach)}까지 반영)"
+
+
 def message(outcomes: list[Outcome], rates: Rates | None, today: dt.date) -> str:
     blocks = ["\n".join(summary(outcomes, rates, today))]
     blocks += ["\n".join(products(o, rates)) for o in outcomes if not o.error and o.new_dates]

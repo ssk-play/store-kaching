@@ -19,7 +19,7 @@ from kaching import appstore, googleplay, msstore, telegram
 from kaching.fx import Rates
 from kaching.http import HttpError
 from kaching.model import Fetched, Sale, Store, StoreError
-from kaching.report import Outcome, message, money, new_dates
+from kaching.report import Outcome, message, money, new_dates, nothing_new
 
 D = dt.date
 
@@ -296,6 +296,17 @@ class ReportTest(unittest.TestCase):
         bad = Outcome(Store("c", "Google Play", (), None), error="인증 401", failing_since=D(2026, 12, 1))
         self.assertEqual(message([bad], None, D(2026, 12, 1)), "Google Play 조회 실패")
 
+    def test_nothing_new(self):
+        outcomes = [
+            Outcome(Store("a", "App Store", (), None), Fetched([], D(2026, 12, 2))),
+            Outcome(Store("b", "MS Store", (), None), Fetched([], D(2026, 12, 2))),
+            Outcome(Store("c", "Google Play", (), None), Fetched([], D(2026, 12, 1))),
+        ]
+        self.assertEqual(nothing_new(outcomes),
+                         "새 집계 없음 (App Store 12/2 · MS Store 12/2 · Google Play 12/1까지 반영)")
+        empty = Outcome(Store("d", "Quiet", (), None), Fetched([], None))
+        self.assertEqual(nothing_new([outcomes[0], empty]), "새 집계 없음 (App Store 12/2 · Quiet -까지 반영)")
+
     def test_telegram_sends_escaped_fixed_width(self):
         sent = {}
 
@@ -346,12 +357,42 @@ class MainTest(unittest.TestCase):
         self.assertNotIn("1.0", self.state.read_text())   # no amounts in state
 
         self.run_cli([fake_store("a", Fetched([day(27), day(29)], D(2026, 11, 29)))], "2026-12-02")
-        self.assertEqual(len(self.sent), 1)                # nothing new, nothing sent
+        self.assertEqual(self.sent[1], "새 집계 없음 (A 11/29까지 반영)")   # nothing new: one line
 
         self.run_cli([fake_store("a", Fetched([day(27), day(29), day(30)], D(2026, 11, 30)))], "2026-12-02")
+        self.assertEqual(len(self.sent), 3)
+        self.assertRegex(self.sent[2], r"(?m)^A +11/30 ")
+        self.assertNotIn("11/29", self.sent[2])
+
+    def test_nothing_new_goes_out_once_a_day(self):
+        day = lambda d: Sale(D(2026, 11, d), "A", "P", 1, 1.0, "USD")
+        quiet = fake_store("a", Fetched([day(29)], D(2026, 11, 30)))
+        self.run_cli([quiet])                              # first run: 11/29 is news
+        self.assertEqual(len(self.sent), 1)
+        self.run_cli([quiet])                              # same day: already had news
+        self.assertEqual(len(self.sent), 1)
+        self.run_cli([quiet], "2026-12-02")
+        self.assertEqual(self.sent[1], "새 집계 없음 (A 11/30까지 반영)")
+        self.assertEqual(json.loads(self.state.read_text())["last_sent"], "2026-12-02")
+        self.run_cli([quiet], "2026-12-02")                # second run that day: silent
         self.assertEqual(len(self.sent), 2)
-        self.assertRegex(self.sent[1], r"(?m)^A +11/30 ")
-        self.assertNotIn("11/29", self.sent[1])
+        self.run_cli([fake_store("a", Fetched([day(29), day(30)], D(2026, 11, 30)))], "2026-12-02")
+        self.assertRegex(self.sent[2], r"(?m)^A +11/30 ")  # news still goes out
+        self.run_cli([quiet], "2026-12-03")
+        self.assertEqual(self.sent[3], "새 집계 없음 (A 11/30까지 반영)")
+
+    def test_nothing_new_send_failure_keeps_state(self):
+        store = fake_store("a", Fetched([Sale(D(2026, 11, 29), "A", "P", 1, 1.0, "USD")], D(2026, 11, 29)))
+        self.run_cli([store])
+        before = self.state.read_text()
+
+        def boom(*a):
+            raise RuntimeError("Telegram sendMessage HTTP 400")
+        with mock.patch.object(cli.telegram, "send", boom):
+            self.assertEqual(self.run_cli([store], "2026-12-02"), 2)
+        self.assertEqual(self.state.read_text(), before)
+        self.run_cli([store], "2026-12-02")                # retried on the next run
+        self.assertEqual(self.sent[1], "새 집계 없음 (A 11/29까지 반영)")
 
     def test_resend_sends_latest_day_again_and_keeps_state(self):
         day = lambda d: Sale(D(2026, 11, d), "A", "P", 1, 1.0, "USD")
@@ -359,14 +400,17 @@ class MainTest(unittest.TestCase):
         self.run_cli([store])
         before = self.state.read_text()
         self.run_cli([store], "2026-12-02")
-        self.assertEqual(len(self.sent), 1)                # nothing new
+        self.assertTrue(self.sent[1].startswith("새 집계 없음"))
+        after_quiet = self.state.read_text()
         self.run_cli([store], "2026-12-02", "--resend")
-        self.assertEqual(len(self.sent), 2)
-        self.assertRegex(self.sent[1], r"(?m)^A +11/29 ")
-        self.assertNotIn("11/27", self.sent[1])
-        self.assertEqual(self.state.read_text(), before)   # same days, still sent
+        self.assertEqual(len(self.sent), 3)
+        self.assertRegex(self.sent[2], r"(?m)^A +11/29 ")
+        self.assertNotIn("11/27", self.sent[2])
+        self.assertEqual(self.state.read_text(), after_quiet)   # same days, still sent
+        self.assertEqual(json.loads(before)["stores"], json.loads(after_quiet)["stores"])
         self.run_cli([store], "2026-12-03")
-        self.assertEqual(len(self.sent), 2)
+        self.assertTrue(self.sent[3].startswith("새 집계 없음"))
+        self.assertNotIn("11/29 ", self.sent[3])
 
     def test_failure_is_reported_counted_and_fails_run(self):
         good = fake_store("a", Fetched([Sale(D(2026, 11, 29), "A", "P", 1, 1.0, "USD")], D(2026, 11, 29)))
@@ -396,6 +440,15 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.run_cli([good], "2026-12-01", "--dry-run"), 0)
         self.assertEqual(self.sent, [])
         self.assertFalse(self.state.exists())
+
+    def test_failure_message_counts_as_todays_message(self):
+        sale = Sale(D(2026, 11, 29), "A", "P", 1, 1.0, "USD")
+        self.run_cli([fake_store("a", Fetched([sale], D(2026, 11, 29)))])
+        self.assertEqual(self.run_cli([fake_store("a", StoreError("인증 401"))], "2026-12-02"), 1)
+        self.assertIn("A 조회 실패", self.sent[1])
+        self.assertEqual(json.loads(self.state.read_text())["last_sent"], "2026-12-02")
+        self.run_cli([fake_store("a", Fetched([sale], D(2026, 11, 30)))], "2026-12-02")
+        self.assertEqual(len(self.sent), 2)                # recovered, nothing new, already told today
 
 
 if __name__ == "__main__":
