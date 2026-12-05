@@ -46,8 +46,8 @@ jobs:
           key: kaching-state-${{ github.run_id }}
           restore-keys: kaching-state-
 
-      # Prints dates and failure reasons only; the message itself (amounts)
-      # never goes to this public log.
+      # Prints dates, failure reasons, each store's time and retries (host and
+      # status only); the message itself (amounts) never goes to this public log.
       - name: Send digest
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -61,6 +61,8 @@ jobs:
           MS_CLIENT_SECRET: ${{ secrets.MS_CLIENT_SECRET }}
           GOOGLE_PLAY_SA_KEY: ${{ secrets.GOOGLE_PLAY_SA_KEY }}
           PLAY_REPORTS_BUCKET: ${{ secrets.PLAY_REPORTS_BUCKET }}
+          # Each line shows up as it is printed, so a slow store is visible.
+          PYTHONUNBUFFERED: "1"
           # Empty on scheduled runs.
           RESEND: ${{ inputs.resend && '--resend' || '' }}
         run: python -m kaching --state .state/state.json $RESEND

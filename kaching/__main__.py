@@ -22,6 +22,7 @@ import copy
 import datetime as dt
 import os
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -33,9 +34,12 @@ from .report import Outcome, message, new_dates, nothing_new, recheck, sale_date
 STORES = [appstore.STORE, msstore.STORE, googleplay.STORE]
 
 
-def collect(env, state, today, resend=False, key=None):
+def collect(env, state, today, resend=False, key=None, log=None):
+    """Query each store in turn; `log` gets each one's log_line as soon as it
+    is done, so a slow store shows up in the log while the run is going."""
     outcomes = []
     for store in STORES:
+        started = time.monotonic()
         entry = statefile.store_entry(state, store.key)
         o = Outcome(store)
         try:
@@ -57,7 +61,10 @@ def collect(env, state, today, resend=False, key=None):
         if o.error:
             since = (entry or {}).get("failing_since")
             o.failing_since = dt.date.fromisoformat(since) if since else today
+        o.seconds = time.monotonic() - started
         outcomes.append(o)
+        if log:
+            log(log_line(o))
     return outcomes
 
 
@@ -87,12 +94,24 @@ def next_state(state, outcomes, today, sent=False, key=None):
 def log_line(o: Outcome) -> str:
     # Goes to the public Actions log: dates and reasons only, never amounts.
     if o.error:
-        return f"{o.store.title}: 조회 실패({o.error})"
-    days = ", ".join(d.isoformat() for d in o.new_dates) or "없음"
-    line = f"{o.store.title}: 새 날짜 {days} (반영 {o.fetched.through})"
-    if o.revisions:
-        line += ", " + ", ".join(d.isoformat() for d, _, _ in o.revisions) + " 수정 있음"
+        line = f"{o.store.title}: 조회 실패({o.error})"
+    else:
+        days = ", ".join(d.isoformat() for d in o.new_dates) or "없음"
+        line = f"{o.store.title}: 새 날짜 {days} (반영 {o.fetched.through})"
+        if o.revisions:
+            line += ", " + ", ".join(d.isoformat() for d, _, _ in o.revisions) + " 수정 있음"
+    if o.seconds is not None:
+        line += f" · {seconds(o.seconds)}"
     return line
+
+
+def seconds(s: float) -> str:
+    return f"{s:.1f}초"
+
+
+def log(line: str) -> None:
+    # Flushed at once: the Actions log shows each line as the run goes.
+    print(line, flush=True)
 
 
 def main(argv=None) -> int:
@@ -110,10 +129,14 @@ def main(argv=None) -> int:
     today = args.today or dt.datetime.now(dt.timezone.utc).date()
     state = statefile.load(args.state)
     key = statefile.sums_key(os.environ.get("TELEGRAM_BOT_TOKEN", ""))
-    outcomes = collect(os.environ, state, today, args.resend, key)
+    outcomes = collect(os.environ, state, today, args.resend, key, log=log)
 
     needs_rates = any(s.currency != "USD" for o in outcomes if o.fetched for s in o.fetched.sales)
-    rates = fx.usd_rates() if needs_rates else None
+    rates = None
+    if needs_rates:
+        started = time.monotonic()
+        rates = fx.usd_rates()
+        log(f"환율 조회 · {seconds(time.monotonic() - started)}")
     failed = any(o.error for o in outcomes)
     news = failed or any(o.new_dates or o.revisions for o in outcomes)
     text = message(outcomes, rates, today) if news else nothing_new(outcomes)
@@ -126,22 +149,22 @@ def main(argv=None) -> int:
         print("\n(dry-run: 텔레그램 " + ("보낼 내용" if worth_sending else "보낼 것 없음 — 새 날짜·수정·실패 없고 오늘 이미 보냄") + ")")
         return 1 if failed else 0
 
-    for o in outcomes:
-        print(log_line(o))
     if worth_sending:
         bot, chat = os.environ.get("TELEGRAM_BOT_TOKEN", ""), os.environ.get("TELEGRAM_CHAT_ID", "")
         if not bot or not chat:
             print("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set", file=sys.stderr)
             return 2
+        started = time.monotonic()
         try:
             telegram.send(bot, chat, text)
         except Exception as e:
             # State is not written, so the same days go out on the next run.
-            print(f"보내기 실패: {e}", file=sys.stderr)
+            print(f"보내기 실패: {e} · {seconds(time.monotonic() - started)}", file=sys.stderr, flush=True)
             return 2
-        print("텔레그램 발송 완료" if news else "새 날짜·수정·실패 없음 — '새 집계 없음' 발송 완료")
+        took = seconds(time.monotonic() - started)
+        log(f"텔레그램 발송 완료 · {took}" if news else f"새 날짜·수정·실패 없음 — '새 집계 없음' 발송 완료 · {took}")
     else:
-        print("새 날짜·수정·실패 없음 — 오늘 이미 보냄, 텔레그램 보내지 않음")
+        log("새 날짜·수정·실패 없음 — 오늘 이미 보냄, 텔레그램 보내지 않음")
 
     statefile.save(args.state, next_state(state, outcomes, today, sent=worth_sending, key=key), today)
     return 1 if failed else 0
