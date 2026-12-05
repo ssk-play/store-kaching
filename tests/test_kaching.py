@@ -5,6 +5,7 @@ import io
 import json
 import tempfile
 import unittest
+import urllib.error
 import urllib.parse
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
@@ -15,7 +16,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
 
 import kaching.__main__ as cli
-from kaching import appstore, googleplay, msstore, state as statefile, telegram
+from kaching import appstore, googleplay, http, msstore, state as statefile, telegram
 from kaching.fx import Rates
 from kaching.http import HttpError
 from kaching.model import Fetched, Sale, Store, StoreError
@@ -405,6 +406,61 @@ class RevisionTest(unittest.TestCase):
         self.assertEqual(cli.log_line(o), "MS Store: 새 날짜 없음 (반영 2026-12-03), 2026-12-02 수정 있음")
 
 
+class HttpRetryLogTest(unittest.TestCase):
+    URL = "https://api.telegram.org/botSECRET123/sendMessage?chat_id=4242"
+
+    def run_call(self, failures, **kw):
+        attempts = iter(failures)
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def urlopen(req, timeout):
+            exc = next(attempts, None)
+            if exc:
+                raise exc
+            return Resp(b"ok")
+        err, sleeps = io.StringIO(), []
+        with mock.patch.object(http.urllib.request, "urlopen", urlopen), \
+                mock.patch.object(http.time, "sleep", sleeps.append), redirect_stderr(err):
+            try:
+                result = http.call(self.URL, headers={"Authorization": "Bearer HDRTOKEN"}, **kw)
+            except (http.HttpError, http.NetworkError) as e:
+                result = e
+        return result, err.getvalue(), sleeps
+
+    def http_error(self, code, retry_after=None):
+        headers = {"Retry-After": retry_after} if retry_after else {}
+        return urllib.error.HTTPError(self.URL, code, "x", headers, io.BytesIO(b"BODYSECRET"))
+
+    def test_each_retry_is_one_line_with_host_and_reason_only(self):
+        result, log, sleeps = self.run_call(
+            [self.http_error(500), urllib.error.URLError(TimeoutError()), self.http_error(429, "90")])
+        self.assertEqual(result, b"ok")
+        self.assertEqual(log.splitlines(), [
+            "재시도 2/5: api.telegram.org HTTP 500, 5초 대기",
+            "재시도 3/5: api.telegram.org TimeoutError, 10초 대기",
+            "재시도 4/5: api.telegram.org HTTP 429, 60초 대기",
+        ])
+        self.assertEqual(sleeps, [5, 10, 60])   # waits unchanged
+        for secret in ("SECRET123", "4242", "HDRTOKEN", "BODYSECRET", "/bot", "?"):
+            self.assertNotIn(secret, log)
+
+    def test_no_line_without_a_retry(self):
+        result, log, sleeps = self.run_call([self.http_error(400)])
+        self.assertIsInstance(result, http.HttpError)
+        self.assertEqual((log, sleeps), ("", []))
+        result, log, sleeps = self.run_call([self.http_error(503)] * 3, tries=3, wait=2)
+        self.assertIsInstance(result, http.HttpError)
+        self.assertEqual(log.splitlines(), ["재시도 2/3: api.telegram.org HTTP 503, 2초 대기",
+                                            "재시도 3/3: api.telegram.org HTTP 503, 4초 대기"])
+        self.assertEqual(sleeps, [2, 4])
+
+
 def fake_store(key, result):
     def fetch(env, today):
         if isinstance(result, Exception):
@@ -520,6 +576,29 @@ class MainTest(unittest.TestCase):
         with mock.patch.object(cli.telegram, "send", boom):
             self.assertEqual(self.run_cli([good]), 2)
         self.assertFalse(self.state.exists())
+
+    def test_each_store_is_logged_with_its_time_as_soon_as_it_is_done(self):
+        lines = []
+        sale = Sale(D(2026, 11, 29), "A", "P", 1, 1.0, "USD")
+
+        def slow_fetch(env, today):
+            self.assertEqual(len(lines), 1)   # the first store's line is out already
+            return Fetched([sale], D(2026, 11, 29))
+        stores = [fake_store("a", StoreError("인증 401")), Store("b", "B", (), slow_fetch)]
+        clock = iter([100.0, 100.3, 200.0, 212.34])
+        with mock.patch.object(cli, "STORES", stores), \
+                mock.patch.object(cli.time, "monotonic", lambda: next(clock)):
+            cli.collect({}, None, D(2026, 12, 1), log=lines.append)
+        self.assertEqual(lines, ["A: 조회 실패(인증 401) · 0.3초",
+                                 "B: 새 날짜 2026-11-29 (반영 2026-11-29) · 12.3초"])
+
+    def test_run_log_has_store_and_telegram_times(self):
+        good = fake_store("a", Fetched([Sale(D(2026, 11, 29), "A", "P", 1, 1.0, "USD")], D(2026, 11, 29)))
+        out = io.StringIO()
+        with mock.patch.object(cli, "STORES", [good]), redirect_stdout(out), redirect_stderr(io.StringIO()):
+            cli.main(["--state", str(self.state), "--today", "2026-12-01"])
+        self.assertRegex(out.getvalue(), r"\AA: 새 날짜 2026-11-29 \(반영 2026-11-29\) · \d+\.\d초\n"
+                                         r"텔레그램 발송 완료 · \d+\.\d초\n\Z")
 
     def test_dry_run_writes_nothing(self):
         good = fake_store("a", Fetched([Sale(D(2026, 11, 29), "A", "P", 1, 1.0, "USD")], D(2026, 11, 29)))

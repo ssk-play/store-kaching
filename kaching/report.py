@@ -45,6 +45,7 @@ class Outcome:
     revisions: tuple[tuple[dt.date, Summary, Summary], ...] = ()
     # Summaries to store after this run; None leaves the stored ones as they are.
     sums: dict[dt.date, Summary] | None = None
+    seconds: float | None = None   # how long the store took, for the log
 
 
 def sale_dates(fetched: Fetched) -> set[dt.date]:
