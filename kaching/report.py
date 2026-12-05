@@ -8,11 +8,18 @@ of tax and store fees, in USD.
     MS Store    11/29   $2.10
     합계               $68.20
     7일               $412.04
+    MS Store 11/27 수정: $10.00 → $12.10 (AirPair 평생권 +1)
     Google Play 조회 실패 (2일째)
 
     [App Store]
     Lifetime EarlyBird  10건  $58.30
     Pro Monthly          4건   $7.80
+
+A day already sent is compared again on later runs while it is among the
+last REVISE_DAYS days a store's data covers; if its sales (count and amount
+per app, product and currency) changed, a "수정" line says how. Amounts are
+compared in the store's own currencies, so a new exchange rate alone is not
+a change.
 """
 import datetime as dt
 import unicodedata
@@ -21,8 +28,10 @@ from dataclasses import dataclass
 
 from .fx import Rates
 from .model import Fetched, Sale, Store
+from .state import Summary
 
 WEEK_DAYS = 7
+REVISE_DAYS = 7   # within every store's lookback window
 
 
 @dataclass
@@ -32,6 +41,10 @@ class Outcome:
     error: str | None = None
     new_dates: tuple[dt.date, ...] = ()
     failing_since: dt.date | None = None   # set when error
+    # Already-sent days whose sales changed: (date, as sent, as now).
+    revisions: tuple[tuple[dt.date, Summary, Summary], ...] = ()
+    # Summaries to store after this run; None leaves the stored ones as they are.
+    sums: dict[dt.date, Summary] | None = None
 
 
 def sale_dates(fetched: Fetched) -> set[dt.date]:
@@ -50,6 +63,34 @@ def new_dates(fetched: Fetched, sent: set[dt.date] | None) -> tuple[dt.date, ...
     if sent is None:
         return (max(dates),) if dates else ()
     return tuple(sorted(dates - sent))
+
+
+def day_summary(sales: list[Sale], date: dt.date) -> Summary:
+    totals: dict[tuple[str, str, str], list] = defaultdict(lambda: [0, 0.0])
+    for s in sales:
+        if s.date == date:
+            totals[(s.app, s.product, s.currency)][0] += s.qty
+            totals[(s.app, s.product, s.currency)][1] += s.amount
+    return {k: (qty, round(amount, 2)) for k, (qty, amount) in totals.items()}
+
+
+def recheck(fetched: Fetched, sent: set[dt.date], new: tuple[dt.date, ...],
+            before: dict[dt.date, Summary] | None):
+    """(summaries to store, revisions) over the last REVISE_DAYS days the data
+    covers in full. A sent day is revised only if its summary as sent is known
+    (`before`); otherwise its current one silently becomes the baseline, as on
+    the first run with this feature or after the cache was lost."""
+    if fetched.through is None or fetched.since is None:
+        return None, ()
+    start = max(fetched.since, fetched.through - dt.timedelta(days=REVISE_DAYS - 1))
+    days = sorted(d for d in sent | sale_dates(fetched) if start <= d <= fetched.through)
+    sums, revised = {}, []
+    for d in days:
+        sums[d] = now = day_summary(fetched.sales, d)
+        old = (before or {}).get(d)
+        if d in sent and d not in new and old is not None and old != now:
+            revised.append((d, old, now))
+    return sums, tuple(revised)
 
 
 def money(sales: list[Sale], rates: Rates | None) -> str:
@@ -84,6 +125,25 @@ def _table(rows: list[list[str]]) -> list[str]:
     return lines
 
 
+def _summary_sales(date: dt.date, summary: Summary) -> list[Sale]:
+    return [Sale(date, app, product, qty, amount, cur) for (app, product, cur), (qty, amount) in summary.items()]
+
+
+def revision(title: str, date: dt.date, old: Summary, now: Summary, rates: Rates | None) -> str:
+    """"MS Store 12/3 수정: $10.00 → $12.10 (AirPair 평생권 +1)": the day's
+    total as sent and now, both at today's rates, and what changed."""
+    changes = []
+    for app, product in sorted({k[:2] for k in old.keys() | now.keys()}):
+        a = {k: v for k, v in old.items() if k[:2] == (app, product)}
+        b = {k: v for k, v in now.items() if k[:2] == (app, product)}
+        if a == b:
+            continue
+        qty = sum(q for q, _ in b.values()) - sum(q for q, _ in a.values())
+        changes.append(f"{app} {product} " + (f"{qty:+d}" if qty else "금액 변동"))
+    return (f"{title} {date.month}/{date.day} 수정: {money(_summary_sales(date, old), rates)} → "
+            f"{money(_summary_sales(date, now), rates)} ({', '.join(changes)})")
+
+
 def _failure(o: Outcome, today: dt.date) -> str:
     line = f"{o.store.title} 조회 실패"
     if o.failing_since and o.failing_since < today:
@@ -108,6 +168,7 @@ def summary(outcomes: list[Outcome], rates: Rates | None, today: dt.date) -> lis
     if rows:
         rows.append(["7일", "", money(week, rates)])
     lines = _table(rows) if rows else []
+    lines += [revision(o.store.title, *r, rates) for o in outcomes if not o.error for r in o.revisions]
     return lines + [_failure(o, today) for o in outcomes if o.error]
 
 
@@ -127,8 +188,9 @@ def products(o: Outcome, rates: Rates | None) -> list[str]:
 
 
 def nothing_new(outcomes: list[Outcome]) -> str:
-    """The one line sent when no store has a new day or a failure, so a quiet
-    day still shows the run happened and how far each store's data reaches."""
+    """The one line sent when no store has a new day, a revision or a failure,
+    so a quiet day still shows the run happened and how far each store's data
+    reaches."""
     reach = [f"{o.store.title} {o.fetched.through.month}/{o.fetched.through.day}"
              if o.fetched.through else f"{o.store.title} -" for o in outcomes]
     return f"새 집계 없음 ({' · '.join(reach)}까지 반영)"

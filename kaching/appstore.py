@@ -134,7 +134,12 @@ def fetch(env: Mapping[str, str], today: dt.date) -> Fetched:
             reports[date] = text
     if not reports:
         raise StoreError(f"최근 {WINDOW_DAYS}일 리포트가 하나도 없음")
-    return Fetched(parse(reports), max(reports))
+    # Days without a report (not out yet, or a gap) are unknown, so coverage
+    # is the unbroken run of reports up to the latest one.
+    since = max(reports)
+    while since - dt.timedelta(days=1) in reports:
+        since -= dt.timedelta(days=1)
+    return Fetched(parse(reports), max(reports), since)
 
 
 STORE = Store(

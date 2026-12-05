@@ -121,7 +121,7 @@ def fetch(env: Mapping[str, str], today: dt.date) -> Fetched:
             "top": 10000,
         })
         sales += parse(_pages(token, f"{API}/analytics/inappacquisitions?{query}"), name, through)
-    return Fetched(sales, through)
+    return Fetched(sales, through, start)
 
 
 STORE = Store(

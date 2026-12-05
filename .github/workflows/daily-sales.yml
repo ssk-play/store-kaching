@@ -35,7 +35,8 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      # Days already reported (dates and failure counters only, no amounts).
+      # Days already reported and failure counters. The last days' sales
+      # summaries are in it only encrypted (key from TELEGRAM_BOT_TOKEN).
       # Cache keys are immutable, so each run saves a new one and the next run
       # restores the newest by prefix.
       - name: Restore state
