@@ -15,11 +15,11 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
 
 import kaching.__main__ as cli
-from kaching import appstore, googleplay, msstore, telegram
+from kaching import appstore, googleplay, msstore, state as statefile, telegram
 from kaching.fx import Rates
 from kaching.http import HttpError
 from kaching.model import Fetched, Sale, Store, StoreError
-from kaching.report import Outcome, message, money, new_dates, nothing_new
+from kaching.report import Outcome, message, money, new_dates, nothing_new, recheck, revision
 
 D = dt.date
 
@@ -75,6 +75,16 @@ class AppStoreParseTest(unittest.TestCase):
             D(2026, 11, 29): tsv(["APPLE", "iap", "Pro", "1", "2.00", "USD", "app-sku", "IAY"]),
         })
         self.assertEqual([(s.app, s.product) for s in sales], [("AudioCast", "Pro")])
+
+
+class AppStoreFetchTest(unittest.TestCase):
+    def test_coverage_is_the_unbroken_run_up_to_the_latest_report(self):
+        out = {D(2026, 12, 4), D(2026, 12, 3), D(2026, 12, 1)}   # 12/2 missing
+        env = {"ASC_KEY_ID": "k", "ASC_ISSUER_ID": "i", "ASC_VENDOR_NUMBER": "v", "ASC_PRIVATE_KEY": "p"}
+        with mock.patch.object(appstore, "make_token", lambda *a: "tok"), \
+                mock.patch.object(appstore, "_report", lambda tok, v, d: tsv() if d in out else None):
+            f = appstore.fetch(env, D(2026, 12, 5))
+        self.assertEqual((f.since, f.through), (D(2026, 12, 3), D(2026, 12, 4)))
 
 
 class MsStoreParseTest(unittest.TestCase):
@@ -227,9 +237,15 @@ class GooglePlayTest(unittest.TestCase):
         with mock.patch.object(googleplay, "call", fake_call):
             f = googleplay.fetch(env, D(2026, 12, 1))
         self.assertEqual(f.through, D(2026, 11, 29))   # written 12-01, settles 2 days
+        self.assertEqual(f.since, D(2026, 11, 17))     # WINDOW_DAYS back
         self.assertEqual([s.date for s in f.sales], [D(2026, 11, 29), D(2026, 11, 30)])
         self.assertTrue(all("/b/pubsite_prod_x/o/sales%2Fsalesreport_" in u for u in seen))
         self.assertEqual(new_dates(f, set()), (D(2026, 11, 29),))   # 11-30 waits
+
+        objects["sales/salesreport_202612.zip"] = objects.pop("sales/salesreport_202611.zip")
+        with mock.patch.object(googleplay, "call", fake_call):
+            f = googleplay.fetch(env, D(2026, 12, 3))
+        self.assertEqual(f.since, D(2026, 12, 1))      # no November file: November unknown
 
         objects.clear()
         with mock.patch.object(googleplay, "call", fake_call), self.assertRaises(StoreError):
@@ -317,6 +333,76 @@ class ReportTest(unittest.TestCase):
             telegram.send("bot", "chat", "A&B <Pro>  1건")
         self.assertEqual(sent["parse_mode"], "HTML")
         self.assertEqual(sent["text"], "<pre>A&amp;B &lt;Pro&gt;  1건</pre>")
+
+
+def summary(*rows):
+    return {(a, p, c): (q, m) for a, p, c, q, m in rows}
+
+
+class StateSumsTest(unittest.TestCase):
+    def test_sealed_round_trip_and_unreadable_without_the_key(self):
+        key = statefile.sums_key("bot-token")
+        sums = {D(2026, 12, 3): summary(("AirPair", "Lifetime", "USD", 2, 12.34))}
+        entry = {"sums": statefile.seal(key, "msstore", sums)}
+        self.assertNotIn("12.34", entry["sums"])
+        self.assertNotIn("AirPair", entry["sums"])
+        self.assertEqual(statefile.unseal(key, "msstore", entry), sums)
+        self.assertIsNone(statefile.unseal(statefile.sums_key("other token"), "msstore", entry))
+        self.assertIsNone(statefile.unseal(key, "appstore", entry))   # bound to its store
+        self.assertIsNone(statefile.unseal(None, "msstore", entry))
+        self.assertIsNone(statefile.unseal(key, "msstore", {"sums": "garbage"}))
+        self.assertIsNone(statefile.unseal(key, "msstore", {}))
+        self.assertIsNone(statefile.sums_key(""))
+
+
+class RevisionTest(unittest.TestCase):
+    def sale(self, d, qty, amount, product="Lifetime", cur="USD"):
+        return Sale(D(2026, 12, d), "AirPair", product, qty, amount, cur)
+
+    def test_recheck(self):
+        f = Fetched([self.sale(1, 1, 5.0), self.sale(3, 2, 10.0), self.sale(4, 1, 5.0)],
+                    D(2026, 12, 4), since=D(2026, 11, 20))
+        before = {D(2026, 12, 1): summary(("AirPair", "Lifetime", "USD", 1, 5.0)),
+                  D(2026, 12, 3): summary(("AirPair", "Lifetime", "USD", 1, 5.0))}
+        sent = {D(2026, 11, 27), D(2026, 12, 1), D(2026, 12, 2), D(2026, 12, 3)}
+        sums, revised = recheck(f, sent, (D(2026, 12, 4),), before)
+        # 11/27 is out of the 7-day window; 12/2 was sent and now has nothing.
+        self.assertEqual(sorted(sums), [D(2026, 11, 28) + dt.timedelta(days=i) for i in (3, 4, 5, 6)])
+        self.assertEqual(sums[D(2026, 12, 2)], {})
+        self.assertEqual(revised, ((D(2026, 12, 3), before[D(2026, 12, 3)],
+                                    summary(("AirPair", "Lifetime", "USD", 2, 10.0))),))
+        # 12/2 had no summary as sent: silently the baseline, not a revision.
+        self.assertEqual(recheck(f, sent, (), None)[1], ())        # nothing stored yet
+        self.assertEqual(recheck(f, set(), (), before)[1], ())     # nothing sent yet
+        self.assertEqual(recheck(f, sent, (D(2026, 12, 3),), before)[1], ())   # resent whole
+
+    def test_days_outside_coverage_are_left_alone(self):
+        f = Fetched([self.sale(4, 1, 5.0)], D(2026, 12, 4), since=D(2026, 12, 4))
+        before = {D(2026, 12, 3): summary(("AirPair", "Lifetime", "USD", 1, 5.0))}
+        sums, revised = recheck(f, {D(2026, 12, 3), D(2026, 12, 4)}, (), before)
+        self.assertEqual((list(sums), revised), ([D(2026, 12, 4)], ()))
+        self.assertEqual(recheck(Fetched([], D(2026, 12, 4)), {D(2026, 12, 4)}, (), before), (None, ()))
+
+    def test_only_cents_matter(self):
+        f = Fetched([self.sale(3, 1, 0.1), self.sale(3, 1, 0.2)], D(2026, 12, 3), since=D(2026, 12, 1))
+        before = {D(2026, 12, 3): summary(("AirPair", "Lifetime", "USD", 2, 0.3))}
+        self.assertEqual(recheck(f, {D(2026, 12, 3)}, (), before)[1], ())
+
+    def test_revision_line(self):
+        old = summary(("AirPair", "Lifetime", "USD", 2, 20.0), ("AudioCast", "Pro", "EUR", 1, 5.0))
+        new = summary(("AirPair", "Lifetime", "USD", 3, 30.0), ("AudioCast", "Pro", "EUR", 1, 4.5))
+        rates = Rates({"EUR": 0.5}, D(2026, 12, 5))
+        self.assertEqual(revision("MS Store", D(2026, 12, 3), old, new, rates),
+                         "MS Store 12/3 수정: $30.00 → $39.00 (AirPair Lifetime +1, AudioCast Pro 금액 변동)")
+        gone = summary(("AudioCast", "Lifetime", "EUR", 1, 8.0))
+        self.assertEqual(revision("App Store", D(2026, 12, 3), gone, {}, rates),
+                         "App Store 12/3 수정: $16.00 → $0.00 (AudioCast Lifetime -1)")
+
+    def test_message_with_a_revision_only(self):
+        o = Outcome(Store("b", "MS Store", (), None), Fetched([], D(2026, 12, 3)),
+                    revisions=((D(2026, 12, 2), summary(("A", "P", "USD", 1, 1.0)), {}),))
+        self.assertEqual(message([o], None, D(2026, 12, 5)), "MS Store 12/2 수정: $1.00 → $0.00 (A P -1)")
+        self.assertEqual(cli.log_line(o), "MS Store: 새 날짜 없음 (반영 2026-12-03), 2026-12-02 수정 있음")
 
 
 def fake_store(key, result):
@@ -449,6 +535,84 @@ class MainTest(unittest.TestCase):
         self.assertEqual(json.loads(self.state.read_text())["last_sent"], "2026-12-02")
         self.run_cli([fake_store("a", Fetched([sale], D(2026, 11, 30)))], "2026-12-02")
         self.assertEqual(len(self.sent), 2)                # recovered, nothing new, already told today
+
+    def test_changed_day_is_revised_once(self):
+        def store(*sales, through=4):
+            return fake_store("a", Fetched([Sale(D(2026, 12, d), "AirPair", p, q, m, "USD")
+                                            for d, p, q, m in sales],
+                                           D(2026, 12, through), since=D(2026, 11, 20)))
+        self.run_cli([store((3, "Life", 1, 10.0), (4, "Life", 1, 10.0))], "2026-12-05")
+        self.assertRegex(self.sent[0], r"(?m)^A +12/04 ")
+        self.assertNotIn("10.0", self.state.read_text())   # amounts only sealed
+
+        changed = store((3, "Life", 2, 20.0), (4, "Life", 1, 10.0))
+        self.assertEqual(self.run_cli([changed], "2026-12-06"), 0)
+        self.assertEqual(self.sent[1], "A 12/3 수정: $10.00 → $20.00 (AirPair Life +1)")
+        self.assertEqual(json.loads(self.state.read_text())["last_sent"], "2026-12-06")
+        self.run_cli([changed], "2026-12-06")              # told already, today had news
+        self.assertEqual(len(self.sent), 2)
+        self.run_cli([changed], "2026-12-07")
+        self.assertTrue(self.sent[2].startswith("새 집계 없음"))
+
+        # A new day and a revision go out together.
+        self.run_cli([store((3, "Life", 2, 20.0), (4, "Life", 0, 0.5), (5, "Life", 1, 10.0), through=5)],
+                     "2026-12-08")
+        self.assertRegex(self.sent[3], r"(?m)^A +12/05 +\$10\.00$")
+        self.assertIn("A 12/4 수정: $10.00 → $0.50 (AirPair Life -1)", self.sent[3])
+
+    def test_revision_send_failure_sends_it_again(self):
+        day3 = lambda q: fake_store("a", Fetched([Sale(D(2026, 12, 3), "A", "P", q, q * 1.0, "USD")],
+                                                 D(2026, 12, 3), since=D(2026, 11, 20)))
+        self.run_cli([day3(1)], "2026-12-05")
+
+        def boom(*a):
+            raise RuntimeError("Telegram sendMessage HTTP 400")
+        with mock.patch.object(cli.telegram, "send", boom):
+            self.assertEqual(self.run_cli([day3(2)], "2026-12-06"), 2)
+        self.run_cli([day3(2)], "2026-12-06")
+        self.assertEqual(self.sent[1], "A 12/3 수정: $1.00 → $2.00 (A P +1)")
+
+    def test_first_run_with_sums_is_quiet_baseline(self):
+        # State from before this feature: dates sent, no summaries.
+        self.state.write_text(json.dumps({"stores": {"a": {"sent": ["2026-12-03"], "failures": 0,
+                                                           "failing_since": None}},
+                                          "last_sent": "2026-12-05"}))
+        store = lambda q: fake_store("a", Fetched([Sale(D(2026, 12, 3), "A", "P", q, q * 1.0, "USD")],
+                                                  D(2026, 12, 3), since=D(2026, 11, 20)))
+        self.run_cli([store(2)], "2026-12-06")
+        self.assertEqual(self.sent, ["새 집계 없음 (A 12/3까지 반영)"])
+        self.assertIn("sums", json.loads(self.state.read_text())["stores"]["a"])
+        self.run_cli([store(3)], "2026-12-07")
+        self.assertEqual(self.sent[1], "A 12/3 수정: $2.00 → $3.00 (A P +1)")
+
+    def test_exchange_rate_alone_is_no_revision(self):
+        store = fake_store("a", Fetched([Sale(D(2026, 12, 3), "A", "P", 1, 9.0, "EUR")],
+                                        D(2026, 12, 3), since=D(2026, 11, 20)))
+        with mock.patch.object(cli.fx, "usd_rates", lambda: Rates({"EUR": 0.9}, D(2026, 12, 5))):
+            self.run_cli([store], "2026-12-05")
+        with mock.patch.object(cli.fx, "usd_rates", lambda: Rates({"EUR": 0.8}, D(2026, 12, 6))):
+            self.run_cli([store], "2026-12-06")
+        self.assertTrue(self.sent[1].startswith("새 집계 없음"))
+
+    def test_changed_bot_token_rebaselines_quietly(self):
+        store = lambda q: fake_store("a", Fetched([Sale(D(2026, 12, 3), "A", "P", q, q * 1.0, "USD")],
+                                                  D(2026, 12, 3), since=D(2026, 11, 20)))
+        self.run_cli([store(1)], "2026-12-05")
+        with mock.patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "new"}):
+            self.run_cli([store(2)], "2026-12-06")
+            self.assertTrue(self.sent[1].startswith("새 집계 없음"))
+            self.run_cli([store(3)], "2026-12-07")
+        self.assertEqual(self.sent[2], "A 12/3 수정: $2.00 → $3.00 (A P +1)")
+
+    def test_failed_store_keeps_its_sums(self):
+        good = fake_store("a", Fetched([Sale(D(2026, 12, 3), "A", "P", 1, 1.0, "USD")],
+                                       D(2026, 12, 3), since=D(2026, 11, 20)))
+        self.run_cli([good], "2026-12-05")
+        sums = json.loads(self.state.read_text())["stores"]["a"]["sums"]
+        self.run_cli([fake_store("a", StoreError("HTTP 500"))], "2026-12-06")
+        self.assertEqual(json.loads(self.state.read_text())["stores"]["a"]["sums"], sums)
+        self.run_cli([good], "2026-12-07")                 # unchanged: stored copy untouched
+        self.assertEqual(json.loads(self.state.read_text())["stores"]["a"]["sums"], sums)
 
 
 if __name__ == "__main__":

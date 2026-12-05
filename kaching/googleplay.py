@@ -220,6 +220,9 @@ def fetch(env: Mapping[str, str], today: dt.date) -> Fetched:
     for name in month_names(today):
         meta = _get(token, bucket, name, media=False)
         if meta is None:
+            if name == month_names(today)[0]:
+                # No previous month's file: only this month's days are known.
+                since = max(since, today.replace(day=1))
             continue   # this month's file before its first day is in
         try:
             written.append(dt.datetime.fromisoformat(json.loads(meta)["updated"]).date())
@@ -230,7 +233,7 @@ def fetch(env: Mapping[str, str], today: dt.date) -> Fetched:
             sales += parse(unzip_csv(data), since)
     if not written:
         raise StoreError("이번 달·전월 리포트가 하나도 없음, PLAY_REPORTS_BUCKET 확인")
-    return Fetched(sales, max(written) - dt.timedelta(days=SETTLE_DAYS))
+    return Fetched(sales, max(written) - dt.timedelta(days=SETTLE_DAYS), since)
 
 
 STORE = Store(

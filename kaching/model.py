@@ -22,6 +22,10 @@ class Fetched:
     # Latest date the store's data covers. A date up to here with no sales had
     # none; later dates may still change. None if the store had no data at all.
     through: dt.date | None
+    # Earliest date the data covers in full, so a day from here to `through`
+    # with no sales really had none. Days before it (or all days, if None) are
+    # never compared with what was sent: their sales are unknown, not zero.
+    since: dt.date | None = None
 
 
 class StoreError(Exception):

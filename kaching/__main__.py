@@ -11,8 +11,11 @@ Store credentials come from environment variables (see README). A store that
 fails is reported in the message and makes the run exit 1 after the message
 went out, so a failure shows up both in Telegram and as a failed run.
 
-With no new day and no failure, one "nothing new" line goes out instead, at
-most once per UTC day and not on a day that already had a message.
+A day already sent whose sales have changed since (stores keep correcting
+their last few days) gets one "수정" line saying what changed, once per change.
+
+With no new day, revision or failure, one "nothing new" line goes out instead,
+at most once per UTC day and not on a day that already had a message.
 """
 import argparse
 import copy
@@ -24,13 +27,13 @@ from pathlib import Path
 
 from . import appstore, fx, googleplay, msstore, state as statefile, telegram
 from .model import StoreError
-from .report import Outcome, message, new_dates, nothing_new, sale_dates
+from .report import Outcome, message, new_dates, nothing_new, recheck, sale_dates
 
 # Message order. Adding a store = a module with a STORE, listed here.
 STORES = [appstore.STORE, msstore.STORE, googleplay.STORE]
 
 
-def collect(env, state, today, resend=False):
+def collect(env, state, today, resend=False, key=None):
     outcomes = []
     for store in STORES:
         entry = statefile.store_entry(state, store.key)
@@ -42,6 +45,10 @@ def collect(env, state, today, resend=False):
             o.fetched = store.fetch(env, today)
             sent = None if entry is None or resend else statefile.sent_dates(entry)
             o.new_dates = new_dates(o.fetched, sent)
+            before = statefile.unseal(key, store.key, entry)
+            o.sums, o.revisions = recheck(o.fetched, statefile.sent_dates(entry), o.new_dates, before)
+            if o.sums == before:
+                o.sums = None   # unchanged: keep the stored copy as it is
         except StoreError as e:
             o.error = str(e)
         except Exception as e:
@@ -54,7 +61,7 @@ def collect(env, state, today, resend=False):
     return outcomes
 
 
-def next_state(state, outcomes, today, sent=False):
+def next_state(state, outcomes, today, sent=False, key=None):
     new = copy.deepcopy(state) if state else {"stores": {}}
     if sent:
         new["last_sent"] = today.isoformat()
@@ -70,6 +77,10 @@ def next_state(state, outcomes, today, sent=False):
                                    {d.isoformat() for d in sale_dates(o.fetched)})
             entry["failures"] = 0
             entry["failing_since"] = None
+            # The days revised now are stored as they are now, so a change is
+            # reported once.
+            if key is not None and o.sums is not None:
+                entry["sums"] = statefile.seal(key, o.store.key, o.sums)
     return new
 
 
@@ -78,7 +89,10 @@ def log_line(o: Outcome) -> str:
     if o.error:
         return f"{o.store.title}: 조회 실패({o.error})"
     days = ", ".join(d.isoformat() for d in o.new_dates) or "없음"
-    return f"{o.store.title}: 새 날짜 {days} (반영 {o.fetched.through})"
+    line = f"{o.store.title}: 새 날짜 {days} (반영 {o.fetched.through})"
+    if o.revisions:
+        line += ", " + ", ".join(d.isoformat() for d, _, _ in o.revisions) + " 수정 있음"
+    return line
 
 
 def main(argv=None) -> int:
@@ -95,12 +109,13 @@ def main(argv=None) -> int:
 
     today = args.today or dt.datetime.now(dt.timezone.utc).date()
     state = statefile.load(args.state)
-    outcomes = collect(os.environ, state, today, args.resend)
+    key = statefile.sums_key(os.environ.get("TELEGRAM_BOT_TOKEN", ""))
+    outcomes = collect(os.environ, state, today, args.resend, key)
 
     needs_rates = any(s.currency != "USD" for o in outcomes if o.fetched for s in o.fetched.sales)
     rates = fx.usd_rates() if needs_rates else None
     failed = any(o.error for o in outcomes)
-    news = failed or any(o.new_dates for o in outcomes)
+    news = failed or any(o.new_dates or o.revisions for o in outcomes)
     text = message(outcomes, rates, today) if news else nothing_new(outcomes)
     # A second run on the same day (external cron plus the backup schedule)
     # stays silent unless it has news of its own.
@@ -108,7 +123,7 @@ def main(argv=None) -> int:
 
     if args.dry_run:
         print(text)
-        print("\n(dry-run: 텔레그램 " + ("보낼 내용" if worth_sending else "보낼 것 없음 — 새 날짜·실패 없고 오늘 이미 보냄") + ")")
+        print("\n(dry-run: 텔레그램 " + ("보낼 내용" if worth_sending else "보낼 것 없음 — 새 날짜·수정·실패 없고 오늘 이미 보냄") + ")")
         return 1 if failed else 0
 
     for o in outcomes:
@@ -124,11 +139,11 @@ def main(argv=None) -> int:
             # State is not written, so the same days go out on the next run.
             print(f"보내기 실패: {e}", file=sys.stderr)
             return 2
-        print("텔레그램 발송 완료" if news else "새 날짜·실패 없음 — '새 집계 없음' 발송 완료")
+        print("텔레그램 발송 완료" if news else "새 날짜·수정·실패 없음 — '새 집계 없음' 발송 완료")
     else:
-        print("새 날짜·실패 없음 — 오늘 이미 보냄, 텔레그램 보내지 않음")
+        print("새 날짜·수정·실패 없음 — 오늘 이미 보냄, 텔레그램 보내지 않음")
 
-    statefile.save(args.state, next_state(state, outcomes, today, sent=worth_sending), today)
+    statefile.save(args.state, next_state(state, outcomes, today, sent=worth_sending, key=key), today)
     return 1 if failed else 0
 
 
