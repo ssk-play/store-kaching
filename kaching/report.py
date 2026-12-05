@@ -8,7 +8,7 @@ of tax and store fees, in USD.
     MS Store    11/29   $2.10
     합계               $68.20
     7일               $412.04
-    MS Store 11/27 수정: $30.21 → $31.04 (AirPair 평생권 +1)
+    MS Store 11/27 수정: $10.00 → $12.10 (AirPair 평생권 +1)
     Google Play 조회 실패 (2일째)
 
     [App Store]
@@ -130,7 +130,7 @@ def _summary_sales(date: dt.date, summary: Summary) -> list[Sale]:
 
 
 def revision(title: str, date: dt.date, old: Summary, now: Summary, rates: Rates | None) -> str:
-    """"MS Store 12/3 수정: $30.21 → $31.04 (AirPair 평생권 +1)": the day's
+    """"MS Store 12/3 수정: $10.00 → $12.10 (AirPair 평생권 +1)": the day's
     total as sent and now, both at today's rates, and what changed."""
     changes = []
     for app, product in sorted({k[:2] for k in old.keys() | now.keys()}):

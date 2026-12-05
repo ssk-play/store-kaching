@@ -57,7 +57,7 @@ Premium · monthly  2건  $4.20
 마지막 날까지 **7일** 안의 이미 보낸 날짜를 다시 집계해, 보낸 때와 달라졌으면 그날 메시지에 한 줄을 넣는다.
 
 ```
-MS Store 12/3 수정: $30.21 → $31.04 (AirPair 평생권 +1)
+MS Store 12/3 수정: $10.00 → $12.10 (AirPair 평생권 +1)
 App Store 12/2 수정: $8.40 → $0.00 (AudioCast Lifetime -1)
 ```
 
