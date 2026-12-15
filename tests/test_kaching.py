@@ -293,21 +293,33 @@ class ReportTest(unittest.TestCase):
             Outcome(Store("d", "Quiet", (), None), Fetched([], D(2026, 11, 29))),
         ]
         self.assertEqual(message(outcomes, None, D(2026, 12, 1)), "\n".join([
-            "App Store  11/28   $4.00",
-            "App Store  11/29  $13.00",
-            "MS Store   11/27   $2.60",
-            "합계              $19.60",
-            "7일               $19.60",
+            "합계 $19.60",
+            "7일 $19.60",
+            "",
             "Google Play 조회 실패 (3일째)",
             "",
-            "[App Store]",
-            "Life  1건  $9.00",   # one app: product names only, biggest first
-            "Pro   4건  $8.00",
+            "<b>App Store</b>",
+            "11/28 $4.00",
+            "11/29 $13.00",
+            "• Life 1건 $9.00",   # one app: product names only, biggest first
+            "• Pro 4건 $8.00",
             "",
-            "[MS Store]",
-            "One Pro   1건  $2.10",
-            "Two 기본  1건  $0.50",   # wide characters count double
+            "<b>MS Store</b>",
+            "11/27 $2.60",
+            "• One Pro 1건 $2.10",
+            "• Two 기본 1건 $0.50",
         ]))
+
+    def test_message_has_no_fixed_width_and_escapes_store_text(self):
+        sales = [Sale(D(2026, 11, 29), "A&B", "Pro <1 mo>", 1, 3.0, "USD")]
+        o = Outcome(Store("a", "App Store", (), None), Fetched(sales, D(2026, 11, 29)),
+                    new_dates=(D(2026, 11, 29),),
+                    revisions=((D(2026, 11, 28), {}, summary(("A&B", "Pro <1 mo>", "USD", 1, 3.0))),))
+        text = message([o], None, D(2026, 12, 1))
+        self.assertIn("\n• Pro &lt;1 mo&gt; 1건 $3.00", text)
+        self.assertIn("수정: $0.00 → $3.00 (A&amp;B Pro &lt;1 mo&gt; +1)", text)
+        self.assertNotRegex(text, r"<(?!/?b>)")   # no tag but <b>
+        self.assertNotIn("  ", text)              # no padding
 
     def test_message_failure_only(self):
         bad = Outcome(Store("c", "Google Play", (), None), error="인증 401", failing_since=D(2026, 12, 1))
@@ -324,16 +336,36 @@ class ReportTest(unittest.TestCase):
         empty = Outcome(Store("d", "Quiet", (), None), Fetched([], None))
         self.assertEqual(nothing_new([outcomes[0], empty]), "새 집계 없음 (App Store 12/2 · Quiet -까지 반영)")
 
-    def test_telegram_sends_escaped_fixed_width(self):
+    def send(self, text):
         sent = {}
 
         def fake_call(url, data=None, **kw):
             sent.update(urllib.parse.parse_qsl(data.decode()))
             return b'{"ok": true}'
         with mock.patch.object(telegram, "call", fake_call):
-            telegram.send("bot", "chat", "A&B <Pro>  1건")
+            telegram.send("bot", "chat", text, markup=True)
         self.assertEqual(sent["parse_mode"], "HTML")
-        self.assertEqual(sent["text"], "<pre>A&amp;B &lt;Pro&gt;  1건</pre>")
+        return sent["text"]
+
+    def test_telegram_sends_markup_as_an_ordinary_message(self):
+        text = "<b>App Store</b>\nA&amp;B &lt;Pro&gt; 1건"
+        self.assertEqual(self.send(text), text)
+
+    def test_telegram_cuts_long_markup_between_lines(self):
+        line = "• A&amp;B &lt;Pro&gt; 1건 $1.00"
+        fits = "\n".join(["<b>App Store</b>"] + [line] * 180)
+        self.assertGreater(len(fits), telegram.LIMIT)         # only with its markup
+        self.assertEqual(self.send(fits), fits)
+
+        cut = self.send("\n".join(["<b>App Store</b>"] + [line] * 400))
+        self.assertLessEqual(len(telegram.visible(cut)), telegram.LIMIT)
+        self.assertGreater(len(telegram.visible(cut)), telegram.LIMIT - 60)
+        first, *rest, last = cut.split("\n")
+        self.assertEqual((first, set(rest), last), ("<b>App Store</b>", {line}, "…"))
+
+        one = self.send("<b>" + "&amp;" * 5000 + "</b>")      # a single line too long
+        self.assertRegex(one, r"\A(&amp;)+\n…\Z")
+        self.assertLessEqual(len(telegram.visible(one)), telegram.LIMIT)
 
 
 def summary(*rows):
@@ -476,7 +508,7 @@ class MainTest(unittest.TestCase):
         self.sent = []
         patches = [
             mock.patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "c"}),
-            mock.patch.object(cli.telegram, "send", lambda bot, chat, text: self.sent.append(text)),
+            mock.patch.object(cli.telegram, "send", lambda bot, chat, text, markup: self.sent.append(text)),
             mock.patch.object(cli.fx, "usd_rates", lambda: None),
         ]
         for p in patches:
@@ -492,7 +524,7 @@ class MainTest(unittest.TestCase):
         day = lambda d: Sale(D(2026, 11, d), "A", "P", 1, 1.0, "USD")
         self.assertEqual(self.run_cli([fake_store("a", Fetched([day(27), day(29)], D(2026, 11, 29)))]), 0)
         self.assertEqual(len(self.sent), 1)
-        self.assertRegex(self.sent[0], r"(?m)^A +11/29 ")
+        self.assertRegex(self.sent[0], r"(?m)^<b>A</b>\n11/29 ")
         self.assertNotIn("11/27", self.sent[0])   # first run: latest day only
         state = json.loads(self.state.read_text())
         self.assertEqual(state["stores"]["a"]["sent"], ["2026-11-27", "2026-11-29"])
@@ -503,7 +535,7 @@ class MainTest(unittest.TestCase):
 
         self.run_cli([fake_store("a", Fetched([day(27), day(29), day(30)], D(2026, 11, 30)))], "2026-12-02")
         self.assertEqual(len(self.sent), 3)
-        self.assertRegex(self.sent[2], r"(?m)^A +11/30 ")
+        self.assertRegex(self.sent[2], r"(?m)^<b>A</b>\n11/30 ")
         self.assertNotIn("11/29", self.sent[2])
 
     def test_nothing_new_goes_out_once_a_day(self):
@@ -519,7 +551,7 @@ class MainTest(unittest.TestCase):
         self.run_cli([quiet], "2026-12-02")                # second run that day: silent
         self.assertEqual(len(self.sent), 2)
         self.run_cli([fake_store("a", Fetched([day(29), day(30)], D(2026, 11, 30)))], "2026-12-02")
-        self.assertRegex(self.sent[2], r"(?m)^A +11/30 ")  # news still goes out
+        self.assertRegex(self.sent[2], r"(?m)^<b>A</b>\n11/30 ")  # news still goes out
         self.run_cli([quiet], "2026-12-03")
         self.assertEqual(self.sent[3], "새 집계 없음 (A 11/30까지 반영)")
 
@@ -528,7 +560,7 @@ class MainTest(unittest.TestCase):
         self.run_cli([store])
         before = self.state.read_text()
 
-        def boom(*a):
+        def boom(*a, **kw):
             raise RuntimeError("Telegram sendMessage HTTP 400")
         with mock.patch.object(cli.telegram, "send", boom):
             self.assertEqual(self.run_cli([store], "2026-12-02"), 2)
@@ -546,7 +578,7 @@ class MainTest(unittest.TestCase):
         after_quiet = self.state.read_text()
         self.run_cli([store], "2026-12-02", "--resend")
         self.assertEqual(len(self.sent), 3)
-        self.assertRegex(self.sent[2], r"(?m)^A +11/29 ")
+        self.assertRegex(self.sent[2], r"(?m)^<b>A</b>\n11/29 ")
         self.assertNotIn("11/27", self.sent[2])
         self.assertEqual(self.state.read_text(), after_quiet)   # same days, still sent
         self.assertEqual(json.loads(before)["stores"], json.loads(after_quiet)["stores"])
@@ -559,7 +591,7 @@ class MainTest(unittest.TestCase):
         bad = fake_store("b", StoreError("인증 401"))
         self.assertEqual(self.run_cli([good, bad]), 1)
         self.assertIn("B 조회 실패", self.sent[0])
-        self.assertRegex(self.sent[0], r"(?m)^A +11/29 ")
+        self.assertRegex(self.sent[0], r"(?m)^<b>A</b>\n11/29 ")
         self.assertEqual(self.run_cli([good, bad], "2026-12-02"), 1)
         self.assertIn("B 조회 실패 (2일째)", self.sent[1])
         entry = json.loads(self.state.read_text())["stores"]["b"]
@@ -570,7 +602,7 @@ class MainTest(unittest.TestCase):
         self.assertIn("A 조회 실패", self.sent[0])
 
     def test_send_failure_keeps_state(self):
-        def boom(*a):
+        def boom(*a, **kw):
             raise RuntimeError("Telegram sendMessage HTTP 400")
         good = fake_store("a", Fetched([Sale(D(2026, 11, 29), "A", "P", 1, 1.0, "USD")], D(2026, 11, 29)))
         with mock.patch.object(cli.telegram, "send", boom):
@@ -621,7 +653,7 @@ class MainTest(unittest.TestCase):
                                             for d, p, q, m in sales],
                                            D(2026, 12, through), since=D(2026, 11, 20)))
         self.run_cli([store((3, "Life", 1, 10.0), (4, "Life", 1, 10.0))], "2026-12-05")
-        self.assertRegex(self.sent[0], r"(?m)^A +12/04 ")
+        self.assertRegex(self.sent[0], r"(?m)^<b>A</b>\n12/04 ")
         self.assertNotIn("10.0", self.state.read_text())   # amounts only sealed
 
         changed = store((3, "Life", 2, 20.0), (4, "Life", 1, 10.0))
@@ -636,7 +668,7 @@ class MainTest(unittest.TestCase):
         # A new day and a revision go out together.
         self.run_cli([store((3, "Life", 2, 20.0), (4, "Life", 0, 0.5), (5, "Life", 1, 10.0), through=5)],
                      "2026-12-08")
-        self.assertRegex(self.sent[3], r"(?m)^A +12/05 +\$10\.00$")
+        self.assertRegex(self.sent[3], r"(?m)^<b>A</b>\n12/05 \$10\.00$")
         self.assertIn("A 12/4 수정: $10.00 → $0.50 (AirPair Life -1)", self.sent[3])
 
     def test_revision_send_failure_sends_it_again(self):
@@ -644,7 +676,7 @@ class MainTest(unittest.TestCase):
                                                  D(2026, 12, 3), since=D(2026, 11, 20)))
         self.run_cli([day3(1)], "2026-12-05")
 
-        def boom(*a):
+        def boom(*a, **kw):
             raise RuntimeError("Telegram sendMessage HTTP 400")
         with mock.patch.object(cli.telegram, "send", boom):
             self.assertEqual(self.run_cli([day3(2)], "2026-12-06"), 2)
@@ -692,6 +724,82 @@ class MainTest(unittest.TestCase):
         self.assertEqual(json.loads(self.state.read_text())["stores"]["a"]["sums"], sums)
         self.run_cli([good], "2026-12-07")                 # unchanged: stored copy untouched
         self.assertEqual(json.loads(self.state.read_text())["stores"]["a"]["sums"], sums)
+
+    def day_store(self, *days):
+        return fake_store("a", Fetched([Sale(D(2026, 12, d), "A", "P", 1, 1.0, "USD") for d in days],
+                                       D(2026, 12, max(days)), since=D(2026, 11, 20)))
+
+    def test_late_backup_is_silent_and_leaves_new_days_for_the_next_report(self):
+        self.run_cli([self.day_store(12, 13)], "2026-12-15")                  # 00:00 UTC
+        before = self.state.read_text()
+
+        def unused(env, today):
+            self.fail("a skipped run must not query the stores")
+        out = io.StringIO()
+        with mock.patch.object(cli, "STORES", [Store("a", "A", (), unused)]), redirect_stdout(out):
+            self.assertEqual(cli.main(["--state", str(self.state), "--today", "2026-12-15", "--backup"]), 0)
+        self.assertEqual(out.getvalue(),
+                         "예비 실행 건너뜀 — 오늘(2026-12-15 UTC) 리포트가 이미 나감, 새 집계는 다음 리포트에\n")
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.state.read_text(), before)
+
+        self.run_cli([self.day_store(12, 13, 14)], "2026-12-16")              # next morning
+        self.assertEqual(len(self.sent), 2)
+        self.assertRegex(self.sent[1], r"(?m)^<b>A</b>\n12/14 ")
+
+    def test_late_backup_is_silent_after_a_quiet_or_failure_message(self):
+        self.run_cli([self.day_store(13)], "2026-12-15")
+        self.run_cli([self.day_store(13)], "2026-12-16")                      # nothing new
+        self.assertEqual(self.run_cli([self.day_store(13, 14)], "2026-12-16", "--backup"), 0)
+        self.run_cli([fake_store("a", StoreError("HTTP 500"))], "2026-12-17")  # failure
+        self.assertEqual(self.run_cli([self.day_store(13, 14)], "2026-12-17", "--backup"), 0)
+        self.assertEqual(len(self.sent), 3)
+
+    def test_backup_sends_when_the_days_report_did_not_go_out(self):
+        self.run_cli([self.day_store(13)], "2026-12-14")
+        self.run_cli([self.day_store(13, 14)], "2026-12-15", "--backup")      # no run that morning
+        self.assertRegex(self.sent[1], r"(?m)^<b>A</b>\n12/14 ")
+
+        def boom(*a, **kw):
+            raise RuntimeError("Telegram sendMessage HTTP 502")
+        with mock.patch.object(cli.telegram, "send", boom):                   # failed to send
+            self.assertEqual(self.run_cli([self.day_store(13, 14, 15)], "2026-12-16"), 2)
+        self.run_cli([self.day_store(13, 14, 15)], "2026-12-16", "--backup")
+        self.assertRegex(self.sent[2], r"(?m)^<b>A</b>\n12/15 ")
+        self.run_cli([self.day_store(13, 14, 15)], "2026-12-17", "--backup")
+        self.assertEqual(self.sent[3], "새 집계 없음 (A 12/15까지 반영)")
+
+    def test_backup_with_no_state_or_one_without_last_sent(self):
+        self.run_cli([self.day_store(13)], "2026-12-15", "--backup")          # first run ever
+        self.assertEqual(len(self.sent), 1)
+        self.state.write_text(json.dumps({"stores": {"a": {"sent": ["2026-12-13"], "failures": 0,
+                                                           "failing_since": None}}}))
+        self.run_cli([self.day_store(13, 14)], "2026-12-15", "--backup")
+        self.assertRegex(self.sent[1], r"(?m)^<b>A</b>\n12/14 ")
+        self.assertEqual(json.loads(self.state.read_text())["last_sent"], "2026-12-15")
+
+    def test_dispatch_after_an_on_time_backup_repeats_nothing(self):
+        self.run_cli([self.day_store(13)], "2026-12-15", "--backup")
+        self.run_cli([self.day_store(13)], "2026-12-15")
+        self.assertEqual(len(self.sent), 1)                                   # same days
+        self.run_cli([self.day_store(13)], "2026-12-16", "--backup")
+        self.run_cli([self.day_store(13)], "2026-12-16")
+        self.assertEqual(len(self.sent), 2)                                   # "nothing new" once
+
+    def test_dispatch_does_not_repeat_a_failure_the_backup_reported(self):
+        good, bad = self.day_store(13), fake_store("b", StoreError("HTTP 500"))
+        self.assertEqual(self.run_cli([good, bad], "2026-12-15", "--backup"), 1)
+        self.assertEqual(self.run_cli([good, bad], "2026-12-15"), 1)          # still a failed run
+        self.assertEqual(len(self.sent), 1)
+        self.run_cli([self.day_store(13, 14), bad], "2026-12-15")             # real news goes out
+        self.assertIn("B 조회 실패", self.sent[1])
+        self.assertRegex(self.sent[1], r"(?m)^<b>A</b>\n12/14 ")
+        self.run_cli([fake_store("a", StoreError("HTTP 500")), bad], "2026-12-15")
+        self.assertIn("A 조회 실패", self.sent[2])                             # so does another failure
+        self.run_cli([good, bad], "2026-12-16")
+        self.assertIn("B 조회 실패 (2일째)", self.sent[3])                      # and the next day's
+        self.run_cli([good, bad], "2026-12-16")                               # two dispatches: as before
+        self.assertEqual(len(self.sent), 5)
 
 
 if __name__ == "__main__":

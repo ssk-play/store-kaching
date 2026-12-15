@@ -1,19 +1,25 @@
 """Which days are new, and the Telegram message text.
 
-The message is a fixed-width table (sent as <pre>): first one line per store
-and new day with its net amount, then each store's products. Amounts are net
-of tax and store fees, in USD.
+The message is ordinary text (proportional font, readable on a phone), so
+nothing in it relies on columns: first the totals, then revisions and
+failures, then one block per store with each new day's net amount and its
+products. Store names are bold; everything else is plain. Amounts are net of
+tax and store fees, in USD.
 
-    App Store   11/29  $66.10
-    MS Store    11/29   $2.10
-    합계               $68.20
-    7일               $412.04
+    합계 $68.20
+    7일 $412.04
+
     MS Store 11/27 수정: $10.00 → $12.10 (AirPair 평생권 +1)
     Google Play 조회 실패 (2일째)
 
-    [App Store]
-    Lifetime EarlyBird  10건  $58.30
-    Pro Monthly          4건   $7.80
+    <b>App Store</b>
+    11/29 $66.10
+    • Lifetime EarlyBird 10건 $58.30
+    • Pro Monthly 4건 $7.80
+
+    <b>MS Store</b>
+    11/29 $2.10
+    • Pro (Monthly) 1건 $2.10
 
 A day already sent is compared again on later runs while it is among the
 last REVISE_DAYS days a store's data covers; if its sales (count and amount
@@ -22,7 +28,7 @@ compared in the store's own currencies, so a new exchange rate alone is not
 a change.
 """
 import datetime as dt
-import unicodedata
+import html
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -111,21 +117,6 @@ def money(sales: list[Sale], rates: Rates | None) -> str:
     return " + ".join(parts)
 
 
-def _width(text: str) -> int:
-    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
-
-
-def _table(rows: list[list[str]]) -> list[str]:
-    """Columns padded to a common width: the first left-aligned, the rest right."""
-    widths = [max(_width(r[i]) for r in rows if len(r) > i) for i in range(max(map(len, rows)))]
-    lines = []
-    for r in rows:
-        cells = [r[0] + " " * (widths[0] - _width(r[0]))]
-        cells += [" " * (widths[i] - _width(c)) + c for i, c in enumerate(r[1:], 1)]
-        lines.append("  ".join(cells).rstrip())
-    return lines
-
-
 def _summary_sales(date: dt.date, summary: Summary) -> list[Sale]:
     return [Sale(date, app, product, qty, amount, cur) for (app, product, cur), (qty, amount) in summary.items()]
 
@@ -152,29 +143,31 @@ def _failure(o: Outcome, today: dt.date) -> str:
     return line
 
 
-def summary(outcomes: list[Outcome], rates: Rates | None, today: dt.date) -> list[str]:
-    rows, new, week = [], [], []
+def totals(outcomes: list[Outcome], rates: Rates | None) -> list[str]:
+    """The new days' total and the last 7 days', when there is a new day."""
+    new, week = [], []
     for o in outcomes:
         if o.error:
             continue
-        for date in o.new_dates:
-            day = [s for s in o.fetched.sales if s.date == date]
-            rows.append([o.store.title, f"{date:%m/%d}", money(day, rates)])
-            new += day
+        new += [s for s in o.fetched.sales if s.date in o.new_dates]
         if o.fetched.through:
             start = o.fetched.through - dt.timedelta(days=WEEK_DAYS - 1)
             week += [s for s in o.fetched.sales if start <= s.date <= o.fetched.through]
-    if len(rows) > 1:
-        rows.append(["합계", "", money(new, rates)])
-    if rows:
-        rows.append(["7일", "", money(week, rates)])
-    lines = _table(rows) if rows else []
-    lines += [revision(o.store.title, *r, rates) for o in outcomes if not o.error for r in o.revisions]
+    if not any(o.new_dates for o in outcomes):
+        return []
+    return [f"합계 {money(new, rates)}", f"7일 {money(week, rates)}"]
+
+
+def notices(outcomes: list[Outcome], rates: Rates | None, today: dt.date) -> list[str]:
+    lines = [revision(o.store.title, *r, rates) for o in outcomes if not o.error for r in o.revisions]
     return lines + [_failure(o, today) for o in outcomes if o.error]
 
 
-def products(o: Outcome, rates: Rates | None) -> list[str]:
-    """[Store] and its products' count and amount over the new days, biggest first."""
+def store_lines(o: Outcome, rates: Rates | None) -> list[str]:
+    """Each new day's amount, then the products' count and amount over those
+    days, biggest first."""
+    lines = [f"{date:%m/%d} {money([s for s in o.fetched.sales if s.date == date], rates)}"
+             for date in o.new_dates]
     groups: dict[tuple[str, str], list[Sale]] = defaultdict(list)
     for s in o.fetched.sales:
         if s.date in o.new_dates:
@@ -182,10 +175,18 @@ def products(o: Outcome, rates: Rates | None) -> list[str]:
     one_app = len({app for app, _ in groups}) == 1
     usd = lambda sales: sum(s.amount / (rates.per_usd.get(s.currency) or 1) if rates else s.amount
                             for s in sales)
-    rows = [[product if one_app else f"{app} {product}", f"{sum(s.qty for s in sales)}건",
-             money(sales, rates)]
-            for (app, product), sales in sorted(groups.items(), key=lambda kv: -usd(kv[1]))]
-    return [f"[{o.store.title}]"] + _table(rows)
+    for (app, product), sales in sorted(groups.items(), key=lambda kv: -usd(kv[1])):
+        name = product if one_app else f"{app} {product}"
+        lines.append(f"• {name} {sum(s.qty for s in sales)}건 {money(sales, rates)}")
+    return lines
+
+
+def _markup(blocks: list[tuple[str | None, list[str]]]) -> str:
+    """(bold title or None, lines) blocks as Telegram HTML. All text is
+    escaped here and nowhere else."""
+    esc = lambda text: html.escape(text, quote=False)
+    return "\n\n".join("\n".join(([f"<b>{esc(title)}</b>"] if title else []) + [esc(x) for x in lines])
+                       for title, lines in blocks if lines)
 
 
 def nothing_new(outcomes: list[Outcome]) -> str:
@@ -194,10 +195,10 @@ def nothing_new(outcomes: list[Outcome]) -> str:
     reaches."""
     reach = [f"{o.store.title} {o.fetched.through.month}/{o.fetched.through.day}"
              if o.fetched.through else f"{o.store.title} -" for o in outcomes]
-    return f"새 집계 없음 ({' · '.join(reach)}까지 반영)"
+    return _markup([(None, [f"새 집계 없음 ({' · '.join(reach)}까지 반영)"])])
 
 
 def message(outcomes: list[Outcome], rates: Rates | None, today: dt.date) -> str:
-    blocks = ["\n".join(summary(outcomes, rates, today))]
-    blocks += ["\n".join(products(o, rates)) for o in outcomes if not o.error and o.new_dates]
-    return "\n\n".join(blocks)
+    blocks = [(None, totals(outcomes, rates)), (None, notices(outcomes, rates, today))]
+    blocks += [(o.store.title, store_lines(o, rates)) for o in outcomes if not o.error and o.new_dates]
+    return _markup(blocks)

@@ -102,7 +102,7 @@ class CoreTest(unittest.TestCase):
             sent.update(urllib.parse.parse_qsl(data.decode()))
             return b'{"ok": true}'
         with mock.patch.object(telegram, "call", fake_call):
-            telegram.send("bot", "chat", "A&B <Pro>", pre=False)
+            telegram.send("bot", "chat", "A&B <Pro>")
         self.assertNotIn("parse_mode", sent)
         self.assertEqual(sent["text"], "A&B <Pro>")
 
@@ -236,7 +236,7 @@ class MainTest(unittest.TestCase):
         self.state = Path(tempfile.mkdtemp()) / "reviews.json"
         self.sent, self.fail_send = [], False
 
-        def send(bot, chat, text, pre=True):
+        def send(bot, chat, text):
             if self.fail_send:
                 raise RuntimeError("Telegram sendMessage HTTP 502")
             self.sent.append(text)
