@@ -1,7 +1,9 @@
 name: daily sales
 
 on:
-  # Woken by cron-job.org via workflow_dispatch; schedule is a backup (state file + concurrency prevent double sends).
+  # Woken by cron-job.org via workflow_dispatch; schedule is a backup and often
+  # fires many hours late. A scheduled run sends nothing (--backup) if the state
+  # file says a message already went out that UTC day.
   schedule:
     - cron: "0 0 * * *"   # 00:00 UTC
   workflow_dispatch:
@@ -65,10 +67,12 @@ jobs:
           PYTHONUNBUFFERED: "1"
           # Empty on scheduled runs.
           RESEND: ${{ inputs.resend && '--resend' || '' }}
-        run: python -m kaching --state .state/state.json $RESEND
+          BACKUP: ${{ github.event_name == 'schedule' && '--backup' || '' }}
+        run: python -m kaching --state .state/state.json $RESEND $BACKUP
 
       # Saved even when a store failed (exit 1): the message went out and the
-      # failure counter must carry over.
+      # failure counter must carry over. A skipped backup run saves the state it
+      # restored, unchanged.
       - name: Save state
         if: always() && hashFiles('.state/state.json') != ''
         uses: actions/cache/save@v6

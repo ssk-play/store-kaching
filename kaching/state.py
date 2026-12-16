@@ -18,6 +18,9 @@ figures become the new baseline, silently.
 
 `last_sent` is the last UTC day a message went out, so the "nothing new" line
 goes out at most once a day and not at all on a day that already had news.
+The backup run stops when it is today. A store whose failure the backup run
+reported also has `backup_told`, that day, so the run after it doesn't report
+the same failure again. Either may be missing.
 """
 import base64
 import datetime as dt
@@ -56,6 +59,11 @@ def sent_dates(entry: dict | None) -> set[dt.date]:
 
 def last_sent(state: dict | None) -> dt.date | None:
     day = (state or {}).get("last_sent")
+    return dt.date.fromisoformat(day) if day else None
+
+
+def backup_told(entry: dict | None) -> dt.date | None:
+    day = (entry or {}).get("backup_told")
     return dt.date.fromisoformat(day) if day else None
 
 

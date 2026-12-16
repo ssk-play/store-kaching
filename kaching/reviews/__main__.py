@@ -122,7 +122,7 @@ def main(argv=None) -> int:
             if sent:
                 time.sleep(1)   # stay well under Telegram's per-chat rate limit
             try:
-                telegram.send(bot, chat, text, pre=False)
+                telegram.send(bot, chat, text)
             except Exception as ex:
                 # What went out is recorded below; the rest goes out next run.
                 print(f"보내기 실패: {ex}", file=sys.stderr)
